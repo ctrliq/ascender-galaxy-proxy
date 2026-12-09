@@ -70,7 +70,7 @@ All configuration is by environment variable, read from `.env` in Compose deploy
 All commands run from `src/`, where `go.mod` lives.
 
 - **Tests**: `go test -v -count=1 -race ./...`
-- **Lint**: `golangci-lint run`, requires golangci-lint v2.11.4
+- **Lint**: `golangci-lint run`, requires golangci-lint v2.16.0
 - **Vet**: `go vet ./...`
 
 Always pass `-count=1` to defeat test caching and `-race` to enable the detector, which is what CI runs on every pull request.

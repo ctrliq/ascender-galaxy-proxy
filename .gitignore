@@ -1,3 +1,4 @@
 .env
 .vscode/
 src/ascender_galaxy_proxy
+src/coverage.out

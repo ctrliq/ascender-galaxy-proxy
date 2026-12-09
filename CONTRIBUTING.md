@@ -36,7 +36,7 @@ go vet ./...
 
 Always pass `-count=1` to defeat test caching and `-race` to enable the
 detector. This matches what CI runs on every pull request. The linter is
-pinned to golangci-lint v2.11.4.
+pinned to golangci-lint v2.16.0.
 
 
 ## Making changes
