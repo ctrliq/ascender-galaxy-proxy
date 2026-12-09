@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/ctrliq/ascender-galaxy-proxy/actions/workflows/test.yml/badge.svg)](https://github.com/ctrliq/ascender-galaxy-proxy/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
-[![Go](https://img.shields.io/badge/go-%3E%3D1.26-blue.svg)](https://go.dev)
+[![Go](https://img.shields.io/badge/go-%3E%3D1.27-blue.svg)](https://go.dev)
 
 A caching proxy for Ansible Galaxy, written in Go. It sits between your automation and `galaxy.ansible.com`, serving collection metadata and artifacts from disk so that job runs stay fast, survive an upstream outage, and work inside networks with restricted internet access.
 
 ## Requirements
 
-- Go 1.26 or newer, to build from source
+- Go 1.27 or newer, to build from source
 - Docker with Compose, to run the container
 - A DNS name for the proxy, since clients are handed URLs that point back to it
 
@@ -70,7 +70,7 @@ All configuration is by environment variable, read from `.env` in Compose deploy
 All commands run from `src/`, where `go.mod` lives.
 
 - **Tests**: `go test -v -count=1 -race ./...`
-- **Lint**: `golangci-lint run`, requires golangci-lint v2.11.4
+- **Lint**: `golangci-lint run`, requires golangci-lint v2.16.0
 - **Vet**: `go vet ./...`
 
 Always pass `-count=1` to defeat test caching and `-race` to enable the detector, which is what CI runs on every pull request.

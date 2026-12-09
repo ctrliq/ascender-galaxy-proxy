@@ -1,4 +1,4 @@
-FROM golang:1.26 AS builder
+FROM golang:1.27 AS builder
 
 ENV CGO_ENABLED=0
 
@@ -9,7 +9,7 @@ RUN go mod download
 RUN go build -o ascender_galaxy_proxy ascender_galaxy_proxy.go
 
 ###############################################################################
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN mkdir -p /app/.cache
 COPY --from=builder /app/ascender_galaxy_proxy /app/ascender_galaxy_proxy

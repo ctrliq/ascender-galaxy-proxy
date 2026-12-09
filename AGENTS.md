@@ -1,4 +1,4 @@
-# Copilot Instructions — Ascender Galaxy Proxy
+# Agent Instructions — Ascender Galaxy Proxy
 
 ## Project Summary
 
@@ -9,7 +9,7 @@ Ascender Galaxy Proxy is a Go reverse-proxy/cache for Ansible Galaxy (`galaxy.an
 ```
 .                              # repo root — NO go.mod here
 ├── .github/workflows/
-│   ├── lint.yml               # golangci-lint v2.11.4 (runs on PRs)
+│   ├── lint.yml               # golangci-lint v2.16.0 (runs on PRs)
 │   ├── test.yml               # go test -v -count=1 -race ./... (runs on PRs)
 │   ├── build.yml              # docker compose build + push (on push to main/devel/feature_*)
 │   └── release.yml            # manual workflow: tag, draft release, push image
@@ -27,7 +27,7 @@ Ascender Galaxy Proxy is a Go reverse-proxy/cache for Ansible Galaxy (`galaxy.an
 │   ├── lru_test.go            # LRU cache unit tests
 │   ├── metrics_test.go        # metrics increment, flush, snapshot, Prometheus output tests
 │   ├── util_test.go           # RawBytes, formatHashKey, rewriteBodyURLs, HTTP client tests
-│   ├── Dockerfile             # multi-stage: golang:1.26 builder → alpine:3.24 runtime
+│   ├── Dockerfile             # multi-stage: golang:1.27 builder → alpine:3.25 runtime
 │   └── .dockerignore
 ```
 
@@ -36,7 +36,7 @@ Ascender Galaxy Proxy is a Go reverse-proxy/cache for Ansible Galaxy (`galaxy.an
 - Test files are also `package main` (white-box tests with access to unexported symbols).
 - `helpers_test.go` defines `newTestProxy(t)` — the standard way to create a `GalaxyProxy` for tests. Always use it.
 - `helpers_test.go` also provides `roundTripFunc` and `setUpstream()` for mocking HTTP upstreams in tests.
-- There is no `golangci-lint` config file; CI uses default settings with golangci-lint v2.11.4.
+- There is no `golangci-lint` config file; CI uses default settings with golangci-lint v2.16.0.
 - Dependencies: `gin-gonic/gin`, `cespare/xxhash/v2`, `golang.org/x/sync` (singleflight). No ORM, no database.
 
 ## Build & Test Commands
@@ -67,7 +67,7 @@ All three commands pass cleanly on the current codebase.
 
 ## CI Checks (Run on Every PR)
 
-1. **Lint** (`.github/workflows/lint.yml`): `golangci-lint` v2.11.4 with default config, working directory `src/`.
+1. **Lint** (`.github/workflows/lint.yml`): `golangci-lint` v2.16.0 with default config, working directory `src/`.
 2. **Unit Tests** (`.github/workflows/test.yml`): `go test -v -count=1 -race ./...`, working directory `src/`, Go version from `src/go.mod`.
 
 Both have a 10-minute timeout. Go version is read from `src/go.mod`.
