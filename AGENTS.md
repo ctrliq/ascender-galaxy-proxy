@@ -1,4 +1,4 @@
-# Copilot Instructions — Ascender Galaxy Proxy
+# Agent Instructions — Ascender Galaxy Proxy
 
 ## Project Summary
 
@@ -27,7 +27,7 @@ Ascender Galaxy Proxy is a Go reverse-proxy/cache for Ansible Galaxy (`galaxy.an
 │   ├── lru_test.go            # LRU cache unit tests
 │   ├── metrics_test.go        # metrics increment, flush, snapshot, Prometheus output tests
 │   ├── util_test.go           # RawBytes, formatHashKey, rewriteBodyURLs, HTTP client tests
-│   ├── Dockerfile             # multi-stage: golang:1.26 builder → alpine:3.24 runtime
+│   ├── Dockerfile             # multi-stage: golang:1.27 builder → alpine:3.25 runtime
 │   └── .dockerignore
 ```
 
