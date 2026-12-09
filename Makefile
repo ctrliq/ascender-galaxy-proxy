@@ -13,8 +13,9 @@ GOLANGCI_LINT_VERSION ?= v2.16.0
 GOLANGCI_LINT  ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 COMPOSE        ?= docker compose
 
-# Host port the container is published on, taken from .env when set.
-EXTERNAL_PORT  := $(or $(shell sed -n 's/^EXTERNAL_PORT=//p' .env 2>/dev/null),80)
+# Host port the container is published on. The environment wins over .env,
+# matching Compose.
+EXTERNAL_PORT  ?= $(or $(shell sed -n 's/^EXTERNAL_PORT=//p' .env 2>/dev/null),80)
 
 .DEFAULT_GOAL := help
 
@@ -97,7 +98,9 @@ stop: ## Stop and remove the container (keeps the cache volume)
 	$(COMPOSE) down
 
 .PHONY: restart
-restart: stop start ## Rebuild and restart the container
+restart: ## Rebuild and restart the container
+	$(MAKE) stop
+	$(MAKE) start
 
 .PHONY: logs
 logs: ## Follow container logs
