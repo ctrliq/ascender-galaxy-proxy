@@ -1274,6 +1274,7 @@ func main() {
         "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
         "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/:version/",
         "/api/v3/plugin/ansible/search/collection-versions/",
+        "/api/content/published/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
     }
 
     for _, route := range galaxyRoutes {
