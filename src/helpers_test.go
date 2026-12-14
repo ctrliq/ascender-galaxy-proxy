@@ -51,6 +51,12 @@ func newTestProxy(t *testing.T) *GalaxyProxy {
 	}
 }
 
+func newTestRouter(g *GalaxyProxy) *gin.Engine {
+	router := gin.New()
+	g.registerRoutes(router)
+	return router
+}
+
 // roundTripFunc is a test helper that implements http.RoundTripper with a function.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 

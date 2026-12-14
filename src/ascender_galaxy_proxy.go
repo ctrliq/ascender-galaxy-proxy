@@ -1236,67 +1236,7 @@ func main() {
     // start background metrics flush goroutine (after optional cache/metrics reset to avoid logical races)
     go galaxyProxy.flushMetricsBackground()
 
-    // root
-    r.GET("/api/", galaxyProxy.Api)
-    r.GET("/metrics", galaxyProxy.MetricsHandler)
-    r.GET("/healthz", func(c *gin.Context) {
-        c.String(200, "OK")
-    })
-
-    // Register upstream handler routes
-    galaxyRoutes := []string{
-        // v1
-        "/api/v1/",
-        "/api/v1/users/",
-        "/api/v1/users/:userid/",
-        "/api/v1/namespaces/",
-        "/api/v1/namespaces/:namespaceid/",
-        "/api/v1/namespaces/:namespaceid/content/",
-        "/api/v1/namespaces/:namespaceid/owners/",
-        "/api/v1/roles/",
-        "/api/v1/roles/:roleid/",
-        "/api/v1/roles/:roleid/versions/",
-        // v2
-        "/api/v2/",
-        "/api/v2/collections/",
-        "/api/v2/collections/:namespace/:name/",
-        "/api/v2/collections/:namespace/:name/versions/",
-        "/api/v2/collections/:namespace/:name/versions/:version/",
-        // v3
-        "/api/v3/",
-        "/api/v3/collections/",
-        "/api/v3/collections/:namespace/:name",
-        "/api/v3/collections/:namespace/:name/",
-        "/api/v3/collections/:namespace/:name/versions/",
-        "/api/v3/collections/:namespace/:name/versions/:version/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/:version/",
-        "/api/v3/plugin/ansible/search/collection-versions/",
-    }
-
-    for _, route := range galaxyRoutes {
-        r.GET(route, galaxyProxy.GalaxyHandler)
-    }
-
-    // Register artifact handler routes
-    artifactRoutes := []string{
-        "/api/v3/plugin/ansible/content/published/collections/artifacts/:artifact",
-        "/download/:artifact",
-    }
-
-    for _, route := range artifactRoutes {
-        r.GET(route, galaxyProxy.ArtifactHandler)
-    }
-
-    // Catch-all route for unproxied paths
-    r.NoRoute(func(c *gin.Context) {
-        slog.Info("Route not proxied", "method", c.Request.Method, "path", c.Request.URL.Path)
-        c.JSON(404, gin.H{
-            "error": "Route not proxied",
-        })
-    })
+    galaxyProxy.registerRoutes(r)
 
     slog.Info("Server starting",
         "app", appName, "version", appVersion, "addr", "0.0.0.0:"+port)
@@ -1343,4 +1283,69 @@ func main() {
     // Flush pending metrics to disk before exit
     galaxyProxy.flushMetricsToDisk()
     slog.Info("Server exited")
+}
+
+func (g *GalaxyProxy) registerRoutes(r *gin.Engine) {
+    r.GET("/api/", g.Api)
+    r.GET("/metrics", g.MetricsHandler)
+    r.GET("/healthz", func(c *gin.Context) {
+        c.String(200, "OK")
+    })
+
+    // Register upstream handler routes
+    galaxyRoutes := []string{
+        // v1
+        "/api/v1/",
+        "/api/v1/users/",
+        "/api/v1/users/:userid/",
+        "/api/v1/namespaces/",
+        "/api/v1/namespaces/:namespaceid/",
+        "/api/v1/namespaces/:namespaceid/content/",
+        "/api/v1/namespaces/:namespaceid/owners/",
+        "/api/v1/roles/",
+        "/api/v1/roles/:roleid/",
+        "/api/v1/roles/:roleid/versions/",
+        // v2
+        "/api/v2/",
+        "/api/v2/collections/",
+        "/api/v2/collections/:namespace/:name/",
+        "/api/v2/collections/:namespace/:name/versions/",
+        "/api/v2/collections/:namespace/:name/versions/:version/",
+        // v3
+        "/api/v3/",
+        "/api/v3/collections/",
+        "/api/v3/collections/:namespace/:name",
+        "/api/v3/collections/:namespace/:name/",
+        "/api/v3/collections/:namespace/:name/versions/",
+        "/api/v3/collections/:namespace/:name/versions/:version/",
+        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name",
+        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/",
+        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
+        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/:version/",
+        "/api/v3/plugin/ansible/search/collection-versions/",
+        // Galaxy can emit this distribution-scoped URL in versions pagination links.
+        "/api/content/published/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
+    }
+
+    for _, route := range galaxyRoutes {
+        r.GET(route, g.GalaxyHandler)
+    }
+
+    // Register artifact handler routes
+    artifactRoutes := []string{
+        "/api/v3/plugin/ansible/content/published/collections/artifacts/:artifact",
+        "/download/:artifact",
+    }
+
+    for _, route := range artifactRoutes {
+        r.GET(route, g.ArtifactHandler)
+    }
+
+    // Catch-all route for unproxied paths
+    r.NoRoute(func(c *gin.Context) {
+        slog.Info("Route not proxied", "method", c.Request.Method, "path", c.Request.URL.Path)
+        c.JSON(404, gin.H{
+            "error": "Route not proxied",
+        })
+    })
 }
