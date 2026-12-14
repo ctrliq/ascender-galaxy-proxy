@@ -305,13 +305,19 @@ func (c *lruCache) Get(key string, maxAge time.Duration) (GalaxyResponse, bool) 
 }
 
 func (c *lruCache) Put(key string, value GalaxyResponse) {
+    c.PutAt(key, value, time.Now())
+}
+
+// PutAt is like Put but records cachedAt instead of time.Now(), so an entry
+// loaded from disk keeps the disk file's age (its mtime).
+func (c *lruCache) PutAt(key string, value GalaxyResponse, cachedAt time.Time) {
     c.mu.Lock()
     defer c.mu.Unlock()
     if elem, ok := c.items[key]; ok {
         c.order.MoveToFront(elem)
         entry := elem.Value.(*lruEntry)
         entry.value = value
-        entry.cachedAt = time.Now()
+        entry.cachedAt = cachedAt
         return
     }
     // Evict oldest if at capacity
@@ -322,7 +328,7 @@ func (c *lruCache) Put(key string, value GalaxyResponse) {
             delete(c.items, oldest.Value.(*lruEntry).key)
         }
     }
-    entry := &lruEntry{key: key, value: value, cachedAt: time.Now()}
+    entry := &lruEntry{key: key, value: value, cachedAt: cachedAt}
     elem := c.order.PushFront(entry)
     c.items[key] = elem
 }
@@ -717,7 +723,8 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
                     slog.Info("Disk cache hit", "url", upstreamURL, "path", fname)
                     g.incrementMetric("hit")
                     g.addResponseTime("cache_hit", time.Since(t).Seconds())
-                    g.memCache.Put(fhash, resp)
+                    // keep the disk age; Put would give the memory copy a fresh lifetime
+                    g.memCache.PutAt(fhash, resp, fileInfo.ModTime())
                     return resp
                 }
             }
