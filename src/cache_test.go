@@ -112,6 +112,45 @@ func TestFetchAndCache_DiskCacheHit(t *testing.T) {
 	}
 }
 
+// A disk hit must not give the memory copy a fresh lifetime: it should
+// expire when the disk entry does, not queryCacheExpire after the read.
+func TestFetchAndCache_DiskCacheHitKeepsDiskAge(t *testing.T) {
+	g := newTestProxy(t)
+	g.queryCacheExpire = 24 * time.Hour
+
+	fhash := "abcd1234abcd1234"
+	fdir := filepath.Join(g.cacheDir, fhash[0:3])
+	if err := os.MkdirAll(fdir, 0700); err != nil {
+		t.Fatalf("MkdirAll(%q) error: %v", fdir, err)
+	}
+	fname := filepath.Join(fdir, fhash+".json")
+
+	data, err := json.Marshal(GalaxyResponse{Code: 200, Body: RawBytes(`{"cached":true}`)})
+	if err != nil {
+		t.Fatalf("json.Marshal error: %v", err)
+	}
+	if err := os.WriteFile(fname, data, 0600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", fname, err)
+	}
+	// Disk entry is 23h old: still valid on disk, with 1h of life left.
+	age := 23 * time.Hour
+	mtime := time.Now().Add(-age)
+	if err := os.Chtimes(fname, mtime, mtime); err != nil {
+		t.Fatalf("Chtimes(%q) error: %v", fname, err)
+	}
+
+	g.fetchAndCache("https://galaxy.ansible.com/api/v1/roles/", fhash, fdir, fname)
+
+	if _, ok := g.memCache.Get(fhash, g.queryCacheExpire); !ok {
+		t.Fatalf("memory cache miss right after disk hit")
+	}
+	// Rather than advancing the clock, shrink maxAge to 59m: an entry stamped
+	// with the disk age (23h) is past that, one stamped at read time is not.
+	if _, ok := g.memCache.Get(fhash, g.queryCacheExpire-age-time.Minute); ok {
+		t.Errorf("memory entry outlives its disk entry: cachedAt was reset to the read time")
+	}
+}
+
 func TestFetchAndCache_DiskCacheExpired(t *testing.T) {
 	var callCount atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
