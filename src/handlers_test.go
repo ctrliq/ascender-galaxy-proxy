@@ -39,9 +39,7 @@ import (
 func TestApiHandler(t *testing.T) {
 	g := newTestProxy(t)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-
-	g.Api(c)
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/", nil))
 
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)
@@ -66,6 +64,24 @@ func TestApiHandler(t *testing.T) {
 	}
 }
 
+func TestHealthzRoute(t *testing.T) {
+	w := httptest.NewRecorder()
+	newTestRouter(newTestProxy(t)).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	if w.Code != http.StatusOK || w.Body.String() != "OK" {
+		t.Errorf("health response = %d %q, want 200 OK", w.Code, w.Body.String())
+	}
+}
+
+func TestUnproxiedRoute(t *testing.T) {
+	w := httptest.NewRecorder()
+	newTestRouter(newTestProxy(t)).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/unproxied", nil))
+
+	if w.Code != http.StatusNotFound || w.Body.String() != `{"error":"Route not proxied"}` {
+		t.Errorf("fallback response = %d %q, want 404 with route error", w.Code, w.Body.String())
+	}
+}
+
 // ── MetricsHandler ───────────────────────────────────────────────────
 
 func TestMetricsHandler(t *testing.T) {
@@ -77,9 +93,7 @@ func TestMetricsHandler(t *testing.T) {
 	g.metrics.TotalCacheHitResponseTimeMicros.Store(100000)  // 0.1 seconds
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-
-	g.MetricsHandler(c)
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)
@@ -104,9 +118,7 @@ func TestMetricsHandler(t *testing.T) {
 func TestMetricsHandler_ZeroCounts(t *testing.T) {
 	g := newTestProxy(t)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-
-	g.MetricsHandler(c)
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)
@@ -219,11 +231,7 @@ func TestArtifactHandler_CachedFile(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	c, engine := gin.CreateTestContext(w)
-	// Gin's c.File needs the engine to be set up properly
-	engine.GET("/download/:artifact", g.ArtifactHandler)
-	c.Request = httptest.NewRequest("GET", urlPath, nil)
-	engine.ServeHTTP(w, c.Request)
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
 
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)
@@ -238,27 +246,53 @@ func TestArtifactHandler_CachedFile(t *testing.T) {
 func TestGalaxyHandler_Success(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Custom-Header", "test-value")
-		w.WriteHeader(200)
-		_, _ = fmt.Fprintf(w, `{"count":1,"results":[]}`)
+		_, _ = fmt.Fprintf(w, `{"path":%q}`, r.URL.Path)
 	}))
 	defer upstream.Close()
 
 	g := newTestProxy(t)
 	setUpstream(g, upstream.URL, upstream.Client())
+	router := newTestRouter(g)
 
-	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/api/v1/roles/", g.GalaxyHandler)
-
-	req := httptest.NewRequest("GET", "/api/v1/roles/", nil)
-	engine.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Errorf("status = %d, want 200", w.Code)
+	paths := []string{
+		"/api/v1/",
+		"/api/v1/users/",
+		"/api/v1/users/42/",
+		"/api/v1/namespaces/",
+		"/api/v1/namespaces/42/",
+		"/api/v1/namespaces/42/content/",
+		"/api/v1/namespaces/42/owners/",
+		"/api/v1/roles/",
+		"/api/v1/roles/42/",
+		"/api/v1/roles/42/versions/",
+		"/api/v2/",
+		"/api/v2/collections/",
+		"/api/v2/collections/amazon/aws/",
+		"/api/v2/collections/amazon/aws/versions/",
+		"/api/v2/collections/amazon/aws/versions/1.0.0/",
+		"/api/v3/",
+		"/api/v3/collections/",
+		"/api/v3/collections/amazon/aws",
+		"/api/v3/collections/amazon/aws/",
+		"/api/v3/collections/amazon/aws/versions/",
+		"/api/v3/collections/amazon/aws/versions/1.0.0/",
+		"/api/v3/plugin/ansible/content/published/collections/index/amazon/aws",
+		"/api/v3/plugin/ansible/content/published/collections/index/amazon/aws/",
+		"/api/v3/plugin/ansible/content/published/collections/index/amazon/aws/versions/",
+		"/api/v3/plugin/ansible/content/published/collections/index/amazon/aws/versions/1.0.0/",
+		"/api/v3/plugin/ansible/search/collection-versions/",
+		"/api/content/published/v3/plugin/ansible/content/published/collections/index/amazon/aws/versions/",
 	}
-	if !strings.Contains(w.Body.String(), `"count":1`) {
-		t.Errorf("unexpected body: %s", w.Body.String())
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+
+			want := fmt.Sprintf(`{"path":%q}`, path)
+			if w.Code != http.StatusOK || w.Body.String() != want {
+				t.Errorf("proxy response = %d %q, want 200 %s", w.Code, w.Body.String(), want)
+			}
+		})
 	}
 }
 
@@ -273,8 +307,7 @@ func TestGalaxyHandler_UpstreamError(t *testing.T) {
 	setUpstream(g, upstream.URL, upstream.Client())
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/api/v1/roles/", g.GalaxyHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/api/v1/roles/", nil)
 	engine.ServeHTTP(w, req)
@@ -296,8 +329,7 @@ func TestGalaxyHandler_WithAuth(t *testing.T) {
 	g.apiToken = "secret-token"
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/api/v1/roles/", g.GalaxyHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/api/v1/roles/", nil)
 	req.Header.Set("Authorization", "Token secret-token")
@@ -311,12 +343,12 @@ func TestGalaxyHandler_WithAuth(t *testing.T) {
 // ── ArtifactHandler with mock upstream ──────────────────────────────
 
 func TestArtifactHandler_DownloadFromUpstream(t *testing.T) {
-	artifactContent := "fake-tar-gz-content-for-testing"
+	const artifactContent = "fake-tar-gz-content-for-testing"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := artifactContent + r.URL.Path
 		w.Header().Set("Content-Type", "application/gzip")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(artifactContent)))
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte(artifactContent))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		_, _ = fmt.Fprint(w, body)
 	}))
 	defer upstream.Close()
 
@@ -327,19 +359,25 @@ func TestArtifactHandler_DownloadFromUpstream(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(g.cacheDir, "download"), 0700); err != nil {
 		t.Fatalf("MkdirAll error: %v", err)
 	}
+	router := newTestRouter(g)
 
-	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/download/:artifact", g.ArtifactHandler)
-
-	req := httptest.NewRequest("GET", "/download/my-collection-1.0.0.tar.gz", nil)
-	engine.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Errorf("status = %d, want 200", w.Code)
+	paths := []string{
+		"/download/my-collection-1.0.0.tar.gz",
+		"/api/v3/plugin/ansible/content/published/collections/artifacts/my-collection-1.0.0.tar.gz",
 	}
-	if w.Body.String() != artifactContent {
-		t.Errorf("body = %q, want %q", w.Body.String(), artifactContent)
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+
+			want := artifactContent + path
+			if w.Code != http.StatusOK || w.Body.String() != want {
+				t.Errorf("download response = %d %q, want 200 %q", w.Code, w.Body.String(), want)
+			}
+			if got := w.Header().Get("Content-Type"); got != "application/gzip" {
+				t.Errorf("Content-Type = %q, want application/gzip", got)
+			}
+		})
 	}
 }
 
@@ -356,8 +394,7 @@ func TestArtifactHandler_UpstreamError(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/download/:artifact", g.ArtifactHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/download/nonexistent.tar.gz", nil)
 	engine.ServeHTTP(w, req)
@@ -381,8 +418,7 @@ func TestArtifactHandler_ContentLengthTooLarge(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/download/:artifact", g.ArtifactHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/download/big-artifact.tar.gz", nil)
 	engine.ServeHTTP(w, req)
@@ -393,6 +429,68 @@ func TestArtifactHandler_ContentLengthTooLarge(t *testing.T) {
 }
 
 // ── URL rewriting with upstream mock ────────────────────────────────
+
+func TestGalaxyHandler_PaginationFromDiskCache(t *testing.T) {
+	const page1 = "/api/v3/collections/amazon/aws/versions/?limit=100"
+	const page2 = "/api/content/published/v3/plugin/ansible/content/published/collections/index/amazon/aws/versions/?limit=100&offset=100"
+	const page2Body = `{"data":[{"version":"10.1.2"}]}`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != page2 {
+			t.Errorf("upstream request = %s %s, want GET %s", r.Method, r.URL.RequestURI(), page2)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, page2Body)
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+
+	page1URL := upstream.URL + page1
+	key := formatHashKey(xxhash.Sum64String(page1URL))
+	dir := filepath.Join(g.cacheDir, key[:3])
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := json.Marshal(GalaxyResponse{
+		Code: http.StatusOK,
+		Url:  page1URL,
+		Body: RawBytes(fmt.Sprintf(`{"links":{"next":%q}}`, page2)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, key+".json"), cached, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	router := newTestRouter(g)
+	first := httptest.NewRecorder()
+	router.ServeHTTP(first, httptest.NewRequest(http.MethodGet, page1, nil))
+	if first.Code != http.StatusOK {
+		t.Fatalf("page 1 status = %d, want 200: %s", first.Code, first.Body)
+	}
+	var versions struct {
+		Links struct {
+			Next string `json:"next"`
+		} `json:"links"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &versions); err != nil {
+		t.Fatal(err)
+	}
+	if versions.Links.Next != page2 {
+		t.Fatalf("page 1 links.next = %q, want %q", versions.Links.Next, page2)
+	}
+
+	second := httptest.NewRecorder()
+	router.ServeHTTP(second, httptest.NewRequest(http.MethodGet, versions.Links.Next, nil))
+	if second.Code != http.StatusOK || second.Body.String() != page2Body {
+		t.Fatalf("page 2 response = %d %s, want 200 %s", second.Code, second.Body, page2Body)
+	}
+}
 
 func TestGalaxyHandler_URLRewriting(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -408,8 +506,7 @@ func TestGalaxyHandler_URLRewriting(t *testing.T) {
 	g.baseURL = "https://proxy.example.com"
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/api/v1/roles/", g.GalaxyHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/api/v1/roles/", nil)
 	engine.ServeHTTP(w, req)
@@ -441,10 +538,9 @@ func TestGalaxyHandler_CacheHitOnSecondRequest(t *testing.T) {
 	g := newTestProxy(t)
 	setUpstream(g, upstream.URL, upstream.Client())
 
+	engine := newTestRouter(g)
 	makeRequest := func() *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		_, engine := gin.CreateTestContext(w)
-		engine.GET("/api/v1/roles/", g.GalaxyHandler)
 		req := httptest.NewRequest("GET", "/api/v1/roles/", nil)
 		engine.ServeHTTP(w, req)
 		return w
@@ -492,8 +588,7 @@ func TestArtifactHandler_NoContentLength(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/download/:artifact", g.ArtifactHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/download/collection-1.0.0.tar.gz", nil)
 	engine.ServeHTTP(w, req)
@@ -518,8 +613,7 @@ func TestGalaxyHandler_QueryParams(t *testing.T) {
 	setUpstream(g, upstream.URL, upstream.Client())
 
 	w := httptest.NewRecorder()
-	_, engine := gin.CreateTestContext(w)
-	engine.GET("/api/v1/roles/", g.GalaxyHandler)
+	engine := newTestRouter(g)
 
 	req := httptest.NewRequest("GET", "/api/v1/roles/?page=2&page_size=10", nil)
 	engine.ServeHTTP(w, req)
