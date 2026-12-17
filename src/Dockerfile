@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+FROM golang:1.27 AS builder
 
 ENV CGO_ENABLED=0
 
@@ -6,8 +6,7 @@ COPY go.mod go.sum ascender_galaxy_proxy.go /app/
 
 WORKDIR /app
 RUN go mod download
-ARG TARGETOS TARGETARCH
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o ascender_galaxy_proxy ascender_galaxy_proxy.go
+RUN go build -o ascender_galaxy_proxy ascender_galaxy_proxy.go
 
 ###############################################################################
 FROM alpine:3.25
