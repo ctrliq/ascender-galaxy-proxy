@@ -112,6 +112,8 @@ jobs:
           context: ./src
           push: true
           tags: ghcr.io/${{ github.repository }}:${{ env.IMAGE_VERSION }}-${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ env.IMAGE_VERSION }}
 
   release-containers:
     needs: build

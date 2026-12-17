@@ -6,7 +6,8 @@ COPY go.mod go.sum ascender_galaxy_proxy.go /app/
 
 WORKDIR /app
 RUN go mod download
-RUN go build -o ascender_galaxy_proxy ascender_galaxy_proxy.go
+ARG VERSION=dev
+RUN go build -ldflags "-X main.appVersion=${VERSION}" -o ascender_galaxy_proxy ascender_galaxy_proxy.go
 
 ###############################################################################
 FROM alpine:3.25
