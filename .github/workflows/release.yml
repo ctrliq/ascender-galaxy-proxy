@@ -15,11 +15,20 @@ on:
         default: 'no'
 
 jobs:
-  release-containers:
-    runs-on: ubuntu-latest
+  # Build each arch natively (no QEMU), as Ascender's stage.yml does.
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       packages: write
-      contents: write
+      contents: read
     steps:
       - name: Verify inputs
         run: |
@@ -52,7 +61,6 @@ jobs:
       - name: Setup Environment
         run: |
           echo "IMAGE_VERSION=${{ github.event.inputs.version }}" >> $GITHUB_ENV
-          echo "DEBUG=false" > .env
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
@@ -64,9 +72,32 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
-      - name: Build Galaxy Proxy Images
-        run: |
-          docker compose build
+      - name: Build and Push Galaxy Proxy Image (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: ./src
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ env.IMAGE_VERSION }}-${{ matrix.arch }}
+
+  release-containers:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+      contents: write
+    env:
+      IMAGE_VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - name: Checkout Galaxy Proxy Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and Push Git Tag
         run: |
@@ -99,14 +130,15 @@ jobs:
 
       - name: Push Galaxy Proxy Images to ghcr
         run: |
-          docker image tag ascender-galaxy-proxy:latest "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}"
-          docker push "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}"
-          docker image tag ascender-galaxy-proxy:latest "ghcr.io/${{ github.repository }}:latest"
-          docker push "ghcr.io/${{ github.repository }}:latest"
+          docker buildx imagetools create \
+            -t "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}" \
+            -t "ghcr.io/${{ github.repository }}:latest" \
+            "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}-amd64" \
+            "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}-arm64"
 
       - name: Push Galaxy Proxy Images to Depot
         run: |
-          docker image tag ascender-galaxy-proxy:latest "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:${IMAGE_VERSION}"
-          docker push "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:${IMAGE_VERSION}"
-          docker image tag ascender-galaxy-proxy:latest "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:latest"
-          docker push "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:latest"
+          docker buildx imagetools create \
+            -t "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:${IMAGE_VERSION}" \
+            -t "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:latest" \
+            "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}"
