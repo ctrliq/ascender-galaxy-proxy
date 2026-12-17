@@ -53,12 +53,19 @@ jobs:
         run: |
           set -eo pipefail
 
-          if gh api "repos/${REPO}/git/ref/tags/v${VERSION}" >/dev/null 2>&1; then
+          # Fetch in plain assignments, not inside `if`, so set -e stops the
+          # job when a request fails instead of reading it as "not found".
+          # matching-refs answers 200 with [] when nothing matches, and
+          # matches by prefix, hence the exact comparison below.
+          tags=$(gh api --paginate "repos/${REPO}/git/matching-refs/tags/v${VERSION}" --jq '.[].ref')
+          releases=$(gh api --paginate "repos/${REPO}/releases" --jq '.[].tag_name')
+
+          if grep -Fx "refs/tags/v${VERSION}" <<<"${tags}" >/dev/null; then
             >&2 echo "Tag v${VERSION} already exists on remote"
             exit 1
           fi
 
-          if gh api --paginate "repos/${REPO}/releases" --jq '.[].tag_name' | grep -Fx "v${VERSION}" >/dev/null; then
+          if grep -Fx "v${VERSION}" <<<"${releases}" >/dev/null; then
             >&2 echo "Release v${VERSION} already exists"
             exit 1
           fi
