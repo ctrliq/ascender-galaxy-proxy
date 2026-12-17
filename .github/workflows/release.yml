@@ -15,8 +15,64 @@ on:
         default: 'no'
 
 jobs:
+  # Runs once, before anything is built or pushed, so a bad or repeated
+  # version fails without touching the registry.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Write access is what lets the token see draft releases.
+      contents: write
+    env:
+      CONFIRM: ${{ github.event.inputs.confirm }}
+      VERSION: ${{ github.event.inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Verify inputs
+        run: |
+          set -e
+
+          if [[ "${CONFIRM}" != "yes" ]]; then
+            >&2 echo "Confirm must be 'yes'"
+            exit 1
+          fi
+
+          if [[ "${VERSION}" == "" ]]; then
+            >&2 echo "Set version to continue."
+            exit 1
+          fi
+
+          # Validate version format (semantic versioning)
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.]+)?$ ]]; then
+            >&2 echo "Invalid version format. Must be semantic versioning (e.g., 1.2.3, 1.2.3-rc.1)"
+            exit 1
+          fi
+
+      - name: Verify the version has not been released
+        run: |
+          set -eo pipefail
+
+          # Fetch in plain assignments, not inside `if`, so set -e stops the
+          # job when a request fails instead of reading it as "not found".
+          # matching-refs answers 200 with [] when nothing matches, and
+          # matches by prefix, hence the exact comparison below.
+          tags=$(gh api --paginate "repos/${REPO}/git/matching-refs/tags/v${VERSION}" --jq '.[].ref')
+          releases=$(gh api --paginate "repos/${REPO}/releases" --jq '.[].tag_name')
+
+          if grep -Fx "refs/tags/v${VERSION}" <<<"${tags}" >/dev/null; then
+            >&2 echo "Tag v${VERSION} already exists on remote"
+            exit 1
+          fi
+
+          if grep -Fx "v${VERSION}" <<<"${releases}" >/dev/null; then
+            >&2 echo "Release v${VERSION} already exists"
+            exit 1
+          fi
+
   # Build each arch natively (no QEMU), as Ascender's stage.yml does.
   build:
+    needs: verify
     strategy:
       matrix:
         include:
@@ -30,28 +86,6 @@ jobs:
       packages: write
       contents: read
     steps:
-      - name: Verify inputs
-        run: |
-          set -e
-
-          if [[ "${{ github.event.inputs.confirm }}" != "yes" ]]; then
-            >&2 echo "Confirm must be 'yes'"
-            exit 1
-          fi
-
-          if [[ "${{ github.event.inputs.version }}" == "" ]]; then
-            >&2 echo "Set version to continue."
-            exit 1
-          fi
-
-          # Validate version format (semantic versioning)
-          if ! [[ "${{ github.event.inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.]+)?$ ]]; then
-            >&2 echo "Invalid version format. Must be semantic versioning (e.g., 1.2.3, 1.2.3-rc.1)"
-            exit 1
-          fi
-
-          exit 0
-
       - name: Checkout Galaxy Proxy Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
