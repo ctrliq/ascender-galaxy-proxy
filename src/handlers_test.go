@@ -633,3 +633,32 @@ func TestGalaxyHandler_QueryParams(t *testing.T) {
 		t.Errorf("expected page_size forwarded, got: %s", receivedQuery)
 	}
 }
+
+// A long artifact basename must still be served and cached when the upstream
+// omits Content-Length (the buffered path that renames into the cache).
+func TestArtifactHandler_LongBasenameNoContentLength(t *testing.T) {
+	long := strings.Repeat("a", 240) + ".tar.gz"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.(http.Flusher).Flush() // force chunked encoding: no Content-Length
+		_, _ = w.Write([]byte("artifact-bytes"))
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	if err := os.MkdirAll(filepath.Join(g.cacheDir, "download"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	urlPath := "/download/" + long
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+	if w.Code != http.StatusOK || w.Body.String() != "artifact-bytes" {
+		t.Fatalf("status = %d body = %q, want 200 artifact-bytes", w.Code, w.Body.String())
+	}
+	fpath := filepath.Join(g.cacheDir, "download", artifactCacheFilename(urlPath, long))
+	if _, err := os.Stat(fpath); err != nil {
+		t.Errorf("artifact not cached: %v", err)
+	}
+}

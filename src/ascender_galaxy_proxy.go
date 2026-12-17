@@ -947,6 +947,27 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
     c.Data(uresp.Code, "application/json", uresp.Body)
 }
 
+// maxArtifactSuffixLen bounds the readable basename suffix of an artifact cache
+// file name, so that digest + "_" + suffix (65 + 128 bytes) stays well within
+// the common 255-byte filename limit.
+const maxArtifactSuffixLen = 128
+
+// artifactCacheFilename returns the cache file name for an artifact: the digest
+// of the full request path (which keeps names unique) followed by the basename
+// for readability. Long basenames are truncated, keeping a short extension so
+// the cached file is still served with the right Content-Type.
+func artifactCacheFilename(urlPath, baseName string) string {
+    suffix := baseName
+    if len(suffix) > maxArtifactSuffixLen {
+        ext := filepath.Ext(suffix)
+        if len(ext) > 16 {
+            ext = ""
+        }
+        suffix = suffix[:maxArtifactSuffixLen-len(ext)] + ext
+    }
+    return cacheKey(urlPath) + "_" + suffix
+}
+
 func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
 
     // validate api token if configured
@@ -970,8 +991,7 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
         return
     }
 
-    // Include path hash in cache filename to prevent collisions across routes
-    artifactFilename := cacheKey(c.Request.URL.Path) + "_" + baseName
+    artifactFilename := artifactCacheFilename(c.Request.URL.Path, baseName)
 
     // define the cache filename
     fdir := filepath.Join(g.cacheDir, "download")

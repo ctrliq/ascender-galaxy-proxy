@@ -21,6 +21,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -262,5 +263,40 @@ func TestGalaxyResponse_JSONRoundTrip(t *testing.T) {
 	}
 	if decoded.Headers.Get("Content-Type") != "application/json" {
 		t.Errorf("Content-Type header = %q, want %q", decoded.Headers.Get("Content-Type"), "application/json")
+	}
+}
+
+// ── artifactCacheFilename ───────────────────────────────────────────
+
+func TestArtifactCacheFilename(t *testing.T) {
+	const path = "/download/community-general-11.0.0.tar.gz"
+	got := artifactCacheFilename(path, "community-general-11.0.0.tar.gz")
+	if want := cacheKey(path) + "_community-general-11.0.0.tar.gz"; got != want {
+		t.Errorf("short name = %q, want %q", got, want)
+	}
+
+	long := strings.Repeat("a", 240) + ".tar.gz"
+	longPath := "/download/" + long
+	got = artifactCacheFilename(longPath, long)
+	if len(got) > 255 {
+		t.Errorf("long name length = %d, want <= 255", len(got))
+	}
+	if !strings.HasPrefix(got, cacheKey(longPath)+"_") {
+		t.Errorf("long name %q lacks full-path digest prefix", got)
+	}
+	if !strings.HasSuffix(got, ".gz") {
+		t.Errorf("long name %q lost its extension", got)
+	}
+
+	// Names sharing a truncated prefix still differ via the path digest.
+	other := strings.Repeat("a", 240) + "b.tar.gz"
+	if artifactCacheFilename("/download/"+other, other) == got {
+		t.Error("distinct long names produced the same cache file name")
+	}
+
+	// An oversized extension is dropped rather than overflowing the limit.
+	weird := "x." + strings.Repeat("e", 300)
+	if n := len(artifactCacheFilename("/download/"+weird, weird)); n > 255 {
+		t.Errorf("long-extension name length = %d, want <= 255", n)
 	}
 }
