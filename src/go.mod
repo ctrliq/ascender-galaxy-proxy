@@ -3,7 +3,6 @@ module github.com/ctrliq/ascender-galaxy-proxy
 go 1.27.4
 
 require (
-	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/gin-gonic/gin v1.12.0
 	golang.org/x/sync v0.25.0
 )

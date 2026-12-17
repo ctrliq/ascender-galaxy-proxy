@@ -48,9 +48,11 @@ package main
 
 import (
     "bytes"
+    "crypto/sha256"
     "container/list"
     "context"
     "crypto/subtle"
+    "encoding/hex"
     "encoding/json"
     "flag"
     "fmt"
@@ -70,7 +72,6 @@ import (
     "syscall"
     "time"
 
-    "github.com/cespare/xxhash/v2"
     "github.com/gin-gonic/gin"
     "golang.org/x/sync/singleflight"
 )
@@ -607,20 +608,11 @@ func isHopByHopHeader(name string) bool {
     return hopByHopHeaders[name]
 }
 
-// formatHashKey formats a uint64 hash as a zero-padded 16-character hex string
-// without the overhead of fmt.Sprintf.
-func formatHashKey(h uint64) string {
-    const width = 16
-    s := strconv.FormatUint(h, 16)
-    if len(s) >= width {
-        return s
-    }
-    var buf [width]byte
-    for i := range buf {
-        buf[i] = '0'
-    }
-    copy(buf[width-len(s):], s)
-    return string(buf[:])
+// cacheKey returns the hex-encoded SHA-256 digest of s, used as the cache key
+// (and cache file name) for upstream URLs and artifact paths.
+func cacheKey(s string) string {
+    sum := sha256.Sum256([]byte(s))
+    return hex.EncodeToString(sum[:])
 }
 
 // ── Core proxy logic ────────────────────────────────────────────────
@@ -661,12 +653,13 @@ func (g *GalaxyProxy) getUpstreamURL(rhost string, urlPath string, queryParams u
         upstreamURL += "?" + paramString
     }
 
-    // make a hash of this url using xxhash (non-cryptographic, ~20x faster than SHA-256)
-    fhash := formatHashKey(xxhash.Sum64String(upstreamURL))
+    // key the cache on a hash of the full upstream url
+    fhash := cacheKey(upstreamURL)
 
-    // Fast path: check in-memory LRU cache (avoids all disk I/O)
+    // Fast path: check in-memory LRU cache (avoids all disk I/O).
+    // The stored Url must match exactly; anything else is treated as a miss.
     t := time.Now()
-    if cached, ok := g.memCache.Get(fhash, g.queryCacheExpire); ok {
+    if cached, ok := g.memCache.Get(fhash, g.queryCacheExpire); ok && cached.Url == upstreamURL {
         slog.Info("Memory cache hit", "url", upstreamURL)
         g.incrementMetric("hit")
         resp := cached
@@ -720,6 +713,10 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
                 if err := json.Unmarshal(byteValue, &resp); err != nil {
                     // Incompatible cache format (e.g. old headers-as-string format); re-fetch
                     slog.Warn("Incompatible cache file, re-fetching", "path", fname, "error", err)
+                    _ = os.Remove(fname)
+                } else if resp.Url != upstreamURL {
+                    // Entry was stored for a different URL; re-fetch
+                    slog.Warn("Cache file URL mismatch, re-fetching", "path", fname, "url", upstreamURL, "cachedUrl", resp.Url)
                     _ = os.Remove(fname)
                 } else {
                     slog.Info("Disk cache hit", "url", upstreamURL, "path", fname)
@@ -952,6 +949,27 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
     c.Data(uresp.Code, "application/json", uresp.Body)
 }
 
+// maxArtifactSuffixLen bounds the readable basename suffix of an artifact cache
+// file name, so that digest + "_" + suffix (65 + 128 bytes) stays well within
+// the common 255-byte filename limit.
+const maxArtifactSuffixLen = 128
+
+// artifactCacheFilename returns the cache file name for an artifact: the digest
+// of the full request path (which keeps names unique) followed by the basename
+// for readability. Long basenames are truncated, keeping a short extension so
+// the cached file is still served with the right Content-Type.
+func artifactCacheFilename(urlPath, baseName string) string {
+    suffix := baseName
+    if len(suffix) > maxArtifactSuffixLen {
+        ext := filepath.Ext(suffix)
+        if len(ext) > 16 {
+            ext = ""
+        }
+        suffix = suffix[:maxArtifactSuffixLen-len(ext)] + ext
+    }
+    return cacheKey(urlPath) + "_" + suffix
+}
+
 func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
 
     // validate api token if configured
@@ -975,8 +993,7 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
         return
     }
 
-    // Include path hash in cache filename to prevent collisions across routes
-    artifactFilename := formatHashKey(xxhash.Sum64String(c.Request.URL.Path)) + "_" + baseName
+    artifactFilename := artifactCacheFilename(c.Request.URL.Path, baseName)
 
     // define the cache filename
     fdir := filepath.Join(g.cacheDir, "download")

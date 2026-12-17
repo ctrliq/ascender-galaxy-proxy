@@ -30,7 +30,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 )
 
@@ -222,7 +221,7 @@ func TestArtifactHandler_CachedFile(t *testing.T) {
 	// Build the expected cache filename for path "/download/test.tar.gz"
 	urlPath := "/download/test.tar.gz"
 	baseName := filepath.Base(urlPath)
-	artifactFilename := formatHashKey(xxhash.Sum64String(urlPath)) + "_" + baseName
+	artifactFilename := cacheKey(urlPath) + "_" + baseName
 	fpath := filepath.Join(downloadDir, artifactFilename)
 
 	content := []byte("fake-artifact-content")
@@ -450,7 +449,7 @@ func TestGalaxyHandler_PaginationFromDiskCache(t *testing.T) {
 	setUpstream(g, upstream.URL, upstream.Client())
 
 	page1URL := upstream.URL + page1
-	key := formatHashKey(xxhash.Sum64String(page1URL))
+	key := cacheKey(page1URL)
 	dir := filepath.Join(g.cacheDir, key[:3])
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -632,5 +631,34 @@ func TestGalaxyHandler_QueryParams(t *testing.T) {
 	}
 	if !strings.Contains(receivedQuery, "page_size=10") {
 		t.Errorf("expected page_size forwarded, got: %s", receivedQuery)
+	}
+}
+
+// A long artifact basename must still be served and cached when the upstream
+// omits Content-Length (the buffered path that renames into the cache).
+func TestArtifactHandler_LongBasenameNoContentLength(t *testing.T) {
+	long := strings.Repeat("a", 240) + ".tar.gz"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.(http.Flusher).Flush() // force chunked encoding: no Content-Length
+		_, _ = w.Write([]byte("artifact-bytes"))
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	if err := os.MkdirAll(filepath.Join(g.cacheDir, "download"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	urlPath := "/download/" + long
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+	if w.Code != http.StatusOK || w.Body.String() != "artifact-bytes" {
+		t.Fatalf("status = %d body = %q, want 200 artifact-bytes", w.Code, w.Body.String())
+	}
+	fpath := filepath.Join(g.cacheDir, "download", artifactCacheFilename(urlPath, long))
+	if _, err := os.Stat(fpath); err != nil {
+		t.Errorf("artifact not cached: %v", err)
 	}
 }

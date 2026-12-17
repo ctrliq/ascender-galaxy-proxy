@@ -21,6 +21,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -157,29 +158,24 @@ func TestIsHopByHopHeader(t *testing.T) {
 	}
 }
 
-// ── formatHashKey ───────────────────────────────────────────────────
+// ── cacheKey ────────────────────────────────────────────────────────
 
-func TestFormatHashKey(t *testing.T) {
+func TestCacheKey(t *testing.T) {
+	// SHA-256 test vectors (FIPS 180-2)
 	tests := []struct {
-		name     string
-		input    uint64
+		input    string
 		expected string
 	}{
-		{"zero", 0, "0000000000000000"},
-		{"small", 255, "00000000000000ff"},
-		{"large", 0xFFFFFFFFFFFFFFFF, "ffffffffffffffff"},
-		{"mid", 0x123456789ABCDEF0, "123456789abcdef0"},
+		{"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+		{"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := formatHashKey(tt.input)
-			if result != tt.expected {
-				t.Errorf("formatHashKey(%d) = %q, want %q", tt.input, result, tt.expected)
-			}
-			if len(result) != 16 {
-				t.Errorf("formatHashKey(%d) length = %d, want 16", tt.input, len(result))
-			}
-		})
+		if got := cacheKey(tt.input); got != tt.expected {
+			t.Errorf("cacheKey(%q) = %q, want %q", tt.input, got, tt.expected)
+		}
+	}
+	if cacheKey("http://x/a?b=1") == cacheKey("http://x/a?b=2") {
+		t.Error("cacheKey returned the same key for different URLs")
 	}
 }
 
@@ -267,5 +263,40 @@ func TestGalaxyResponse_JSONRoundTrip(t *testing.T) {
 	}
 	if decoded.Headers.Get("Content-Type") != "application/json" {
 		t.Errorf("Content-Type header = %q, want %q", decoded.Headers.Get("Content-Type"), "application/json")
+	}
+}
+
+// ── artifactCacheFilename ───────────────────────────────────────────
+
+func TestArtifactCacheFilename(t *testing.T) {
+	const path = "/download/community-general-11.0.0.tar.gz"
+	got := artifactCacheFilename(path, "community-general-11.0.0.tar.gz")
+	if want := cacheKey(path) + "_community-general-11.0.0.tar.gz"; got != want {
+		t.Errorf("short name = %q, want %q", got, want)
+	}
+
+	long := strings.Repeat("a", 240) + ".tar.gz"
+	longPath := "/download/" + long
+	got = artifactCacheFilename(longPath, long)
+	if len(got) > 255 {
+		t.Errorf("long name length = %d, want <= 255", len(got))
+	}
+	if !strings.HasPrefix(got, cacheKey(longPath)+"_") {
+		t.Errorf("long name %q lacks full-path digest prefix", got)
+	}
+	if !strings.HasSuffix(got, ".gz") {
+		t.Errorf("long name %q lost its extension", got)
+	}
+
+	// Names sharing a truncated prefix still differ via the path digest.
+	other := strings.Repeat("a", 240) + "b.tar.gz"
+	if artifactCacheFilename("/download/"+other, other) == got {
+		t.Error("distinct long names produced the same cache file name")
+	}
+
+	// An oversized extension is dropped rather than overflowing the limit.
+	weird := "x." + strings.Repeat("e", 300)
+	if n := len(artifactCacheFilename("/download/"+weird, weird)); n > 255 {
+		t.Errorf("long-extension name length = %d, want <= 255", n)
 	}
 }
