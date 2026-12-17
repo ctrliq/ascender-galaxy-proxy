@@ -157,29 +157,24 @@ func TestIsHopByHopHeader(t *testing.T) {
 	}
 }
 
-// ── formatHashKey ───────────────────────────────────────────────────
+// ── cacheKey ────────────────────────────────────────────────────────
 
-func TestFormatHashKey(t *testing.T) {
+func TestCacheKey(t *testing.T) {
+	// SHA-256 test vectors (FIPS 180-2)
 	tests := []struct {
-		name     string
-		input    uint64
+		input    string
 		expected string
 	}{
-		{"zero", 0, "0000000000000000"},
-		{"small", 255, "00000000000000ff"},
-		{"large", 0xFFFFFFFFFFFFFFFF, "ffffffffffffffff"},
-		{"mid", 0x123456789ABCDEF0, "123456789abcdef0"},
+		{"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+		{"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := formatHashKey(tt.input)
-			if result != tt.expected {
-				t.Errorf("formatHashKey(%d) = %q, want %q", tt.input, result, tt.expected)
-			}
-			if len(result) != 16 {
-				t.Errorf("formatHashKey(%d) length = %d, want 16", tt.input, len(result))
-			}
-		})
+		if got := cacheKey(tt.input); got != tt.expected {
+			t.Errorf("cacheKey(%q) = %q, want %q", tt.input, got, tt.expected)
+		}
+	}
+	if cacheKey("http://x/a?b=1") == cacheKey("http://x/a?b=2") {
+		t.Error("cacheKey returned the same key for different URLs")
 	}
 }
 

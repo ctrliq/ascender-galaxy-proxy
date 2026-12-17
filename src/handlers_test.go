@@ -30,7 +30,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 )
 
@@ -222,7 +221,7 @@ func TestArtifactHandler_CachedFile(t *testing.T) {
 	// Build the expected cache filename for path "/download/test.tar.gz"
 	urlPath := "/download/test.tar.gz"
 	baseName := filepath.Base(urlPath)
-	artifactFilename := formatHashKey(xxhash.Sum64String(urlPath)) + "_" + baseName
+	artifactFilename := cacheKey(urlPath) + "_" + baseName
 	fpath := filepath.Join(downloadDir, artifactFilename)
 
 	content := []byte("fake-artifact-content")
@@ -450,7 +449,7 @@ func TestGalaxyHandler_PaginationFromDiskCache(t *testing.T) {
 	setUpstream(g, upstream.URL, upstream.Client())
 
 	page1URL := upstream.URL + page1
-	key := formatHashKey(xxhash.Sum64String(page1URL))
+	key := cacheKey(page1URL)
 	dir := filepath.Join(g.cacheDir, key[:3])
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

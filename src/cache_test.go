@@ -125,7 +125,7 @@ func TestFetchAndCache_DiskCacheHitKeepsDiskAge(t *testing.T) {
 	}
 	fname := filepath.Join(fdir, fhash+".json")
 
-	data, err := json.Marshal(GalaxyResponse{Code: 200, Body: RawBytes(`{"cached":true}`)})
+	data, err := json.Marshal(GalaxyResponse{Code: 200, Url: "https://galaxy.ansible.com/api/v1/roles/", Body: RawBytes(`{"cached":true}`)})
 	if err != nil {
 		t.Fatalf("json.Marshal error: %v", err)
 	}
@@ -228,5 +228,118 @@ func TestFetchAndCache_UpstreamDown(t *testing.T) {
 
 	if result.Code != 502 {
 		t.Errorf("Code = %d, want 502 for unreachable upstream", result.Code)
+	}
+}
+
+// ── cached entry URL validation ─────────────────────────────────────
+
+// newCountingUpstream serves a fixed body for every request and counts calls.
+func newCountingUpstream(t *testing.T, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"name":"current"}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A memory cache entry recorded for a different URL is treated as a miss.
+func TestGetUpstreamURL_MemoryCacheURLMismatchIsMiss(t *testing.T) {
+	var calls atomic.Int32
+	upstream := newCountingUpstream(t, &calls)
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+
+	const path = "/api/v3/collections/community/general/versions/11.0.0/"
+	reqURL := upstream.URL + path
+	g.memCache.Put(cacheKey(reqURL), GalaxyResponse{
+		Code: 200,
+		Url:  upstream.URL + "/api/v3/collections/other/collection/versions/1.0.0/",
+		Body: RawBytes(`{"name":"stale"}`),
+	})
+
+	resp := g.getUpstreamURL("http://proxy", path, nil)
+	if strings.Contains(string(resp.Body), "stale") {
+		t.Fatalf("served memory entry for a different URL: %s", resp.Body)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("upstream calls = %d, want 1", calls.Load())
+	}
+	// The current response replaces the mismatched one.
+	if cached, ok := g.memCache.Get(cacheKey(reqURL), g.queryCacheExpire); !ok || cached.Url != reqURL {
+		t.Errorf("memory cache not updated: ok=%v url=%q", ok, cached.Url)
+	}
+}
+
+// A disk cache entry recorded for a different URL is treated as a miss.
+func TestGetUpstreamURL_DiskCacheURLMismatchIsMiss(t *testing.T) {
+	var calls atomic.Int32
+	upstream := newCountingUpstream(t, &calls)
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+
+	const path = "/api/v3/collections/community/general/versions/11.0.0/"
+	reqURL := upstream.URL + path
+	key := cacheKey(reqURL)
+	fdir := filepath.Join(g.cacheDir, key[:3])
+	if err := os.MkdirAll(fdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(GalaxyResponse{
+		Code: 200,
+		Url:  upstream.URL + "/api/v3/collections/other/collection/versions/1.0.0/",
+		Body: RawBytes(`{"name":"stale"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fname := filepath.Join(fdir, key+".json")
+	if err := os.WriteFile(fname, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := g.getUpstreamURL("http://proxy", path, nil)
+	if strings.Contains(string(resp.Body), "stale") {
+		t.Fatalf("served disk entry for a different URL: %s", resp.Body)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("upstream calls = %d, want 1", calls.Load())
+	}
+	// The disk file is rewritten with the current response.
+	raw, err := os.ReadFile(fname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk GalaxyResponse
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.Url != reqURL || strings.Contains(string(onDisk.Body), "stale") {
+		t.Errorf("disk cache not updated: url=%q body=%s", onDisk.Url, onDisk.Body)
+	}
+}
+
+// Requests with different query strings use separate cache entries.
+func TestGetUpstreamURL_QueryParamsIsolateEntries(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"q":%q}`, r.URL.RawQuery)
+	}))
+	defer upstream.Close()
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+
+	const path = "/api/v3/collections/community/general/versions/11.0.0/"
+	g.getUpstreamURL("http://proxy", path, map[string][]string{"a": {"x"}})
+	resp := g.getUpstreamURL("http://proxy", path, nil)
+	if string(resp.Body) != `{"q":""}` {
+		t.Errorf("body = %s, want response for the URL without query", resp.Body)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("upstream calls = %d, want 2", calls.Load())
 	}
 }
