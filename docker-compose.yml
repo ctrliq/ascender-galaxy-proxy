@@ -4,6 +4,8 @@ services:
     build:
       context: ./src
       dockerfile: Dockerfile
+      args:
+        VERSION: ${IMAGE_VERSION:-dev}
     container_name: ascender-galaxy-proxy
     ports:
       - "${EXTERNAL_PORT:-80}:80"

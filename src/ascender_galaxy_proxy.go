@@ -77,7 +77,7 @@ import (
 
 var (
     appName    = "Ascender Galaxy Proxy"
-    appVersion = "1.0.2"
+    appVersion = "dev" // set at build time via -ldflags -X
 )
 
 const defaultCacheDir = ".cache"

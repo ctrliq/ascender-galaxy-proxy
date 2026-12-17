@@ -7,6 +7,7 @@ SRC_DIR        := src
 BINARY         := ascender_galaxy_proxy
 SERVICE        := ascender-galaxy-proxy
 LOCAL_PORT     ?= 8080
+VERSION        ?= $(or $(shell git describe --tags --always --dirty 2>/dev/null),dev)
 # Run a pinned golangci-lint through the local Go toolchain. Older releases
 # cannot read the export data written by newer Go versions.
 GOLANGCI_LINT_VERSION ?= v2.16.0
@@ -35,7 +36,7 @@ env: ## Create .env from .env.example if it does not exist
 
 .PHONY: build
 build: ## Build the proxy binary into src/
-	cd $(SRC_DIR) && go build -o $(BINARY) $(BINARY).go
+	cd $(SRC_DIR) && go build -ldflags "-X main.appVersion=$(VERSION)" -o $(BINARY) $(BINARY).go
 
 .PHONY: run
 run: build ## Build and run the binary locally on LOCAL_PORT, using .env
