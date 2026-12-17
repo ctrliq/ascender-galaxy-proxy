@@ -77,7 +77,9 @@ import (
 
 var (
     appName    = "Ascender Galaxy Proxy"
-    appVersion = "1.0.2"
+    // appVersion is set at build time with -ldflags "-X main.appVersion=...";
+    // the Dockerfile takes it from the VERSION build arg.
+    appVersion = "dev"
 )
 
 const defaultCacheDir = ".cache"

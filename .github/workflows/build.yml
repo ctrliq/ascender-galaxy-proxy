@@ -49,6 +49,8 @@ jobs:
           context: ./src
           push: true
           tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ env.IMAGE_VERSION }}
 
   merge-manifest:
     needs: publish-containers
