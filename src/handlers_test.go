@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -660,5 +661,108 @@ func TestArtifactHandler_LongBasenameNoContentLength(t *testing.T) {
 	fpath := filepath.Join(g.cacheDir, "download", artifactCacheFilename(urlPath, long))
 	if _, err := os.Stat(fpath); err != nil {
 		t.Errorf("artifact not cached: %v", err)
+	}
+}
+
+// ── query parameter validation ──────────────────────────────────────
+
+// Requests that ansible-galaxy sends, and pagination links that Galaxy returns,
+// must all be accepted.
+func TestValidateQueryParams_ClientRequestsAccepted(t *testing.T) {
+	accepted := []string{
+		// ansible-galaxy role install
+		"/api/v1/roles/?owner__username=geerlingguy&name=docker",
+		"/api/v1/roles/10923/versions/?page_size=50",
+		// Galaxy v1 next link
+		"/api/v1/roles/?owner__username=geerlingguy&page=2&page_size=5",
+		// ansible-galaxy collection install (v3 and v2 fallback)
+		"/api/v3/collections/community/general/versions/?limit=100",
+		"/api/v2/collections/community/general/versions/?page_size=100",
+		// Galaxy v3 links.next variants
+		"/api/v3/plugin/ansible/content/published/collections/index/community/general/versions/?limit=100&offset=100",
+		"/api/content/published/v3/plugin/ansible/content/published/collections/index/community/general/versions/?limit=100&offset=100",
+		// no query at all
+		"/api/v3/collections/community/general/versions/11.0.0/",
+		// collection-version search filters
+		"/api/v3/plugin/ansible/search/collection-versions/?namespace=community&name=general&is_highest=true&limit=10",
+		"/api/v3/plugin/ansible/search/collection-versions/?repository_name=published&repository_name=validated&order_by=-version",
+	}
+	for _, raw := range accepted {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateQueryParams(u.Path, u.Query()); err != nil {
+			t.Errorf("%s: unexpected error: %v", raw, err)
+		}
+	}
+}
+
+func TestValidateQueryParams_Rejected(t *testing.T) {
+	long := strings.Repeat("x", maxQueryValueLen+1)
+	many := "/api/v3/plugin/ansible/search/collection-versions/?" + strings.Repeat("repository=1&", maxQueryMultiValues+1)
+	rejected := []string{
+		"/api/v3/collections/community/general/versions/11.0.0/?a=x",          // unknown param
+		"/api/v3/collections/community/general/versions/?page=2",              // v1/v2 param on v3 route
+		"/api/v1/roles/10923/versions/?limit=100",                             // v3 param on v1 route
+		"/api/v3/collections/community/general/versions/?owner__username=x",   // role filter off the role route
+		"/api/v3/collections/community/general/versions/?limit=100&limit=200", // repeated single-value param
+		"/api/v3/collections/community/general/versions/?limit=abc",           // non-numeric
+		"/api/v3/collections/community/general/versions/?offset=-1",           // negative
+		"/api/v3/collections/community/general/versions/?limit=",              // empty numeric
+		"/api/v3/collections/community/general/versions/?limit=1234567890",    // too many digits
+		"/api/v1/roles/?name=" + long,                                         // value too long
+		many,                                                                  // too many values
+	}
+	for _, raw := range rejected {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateQueryParams(u.Path, u.Query()); err == nil {
+			t.Errorf("%.120s: expected an error", raw)
+		}
+	}
+}
+
+// A rejected request returns 400 and is neither sent upstream nor cached.
+func TestGalaxyHandler_RejectsUnknownQueryParam(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	router := newTestRouter(g)
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v3/collections/community/general/versions/11.0.0/?a=x", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "unsupported query parameter") {
+		t.Errorf("body = %s, want unsupported query parameter error", w.Body)
+	}
+	if calls.Load() != 0 {
+		t.Errorf("upstream calls = %d, want 0", calls.Load())
+	}
+	entries, err := os.ReadDir(g.cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "download" {
+			t.Errorf("unexpected cache entry %q after rejected request", e.Name())
+		}
+	}
+
+	// The same route without the extra param is still proxied.
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v3/collections/community/general/versions/?limit=100", nil))
+	if w.Code != http.StatusOK || calls.Load() != 1 {
+		t.Errorf("valid request: status = %d, upstream calls = %d; want 200, 1", w.Code, calls.Load())
 	}
 }

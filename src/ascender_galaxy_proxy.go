@@ -911,6 +911,131 @@ func (g *GalaxyProxy) MetricsHandler(c *gin.Context) {
     c.String(200, b.String())
 }
 
+// ── Query parameter validation ──────────────────────────────────────
+
+// queryParamRule describes one accepted query parameter.
+type queryParamRule struct {
+    numeric bool // value must be a non-negative integer
+    multi   bool // parameter may be repeated (upstream reads it as a list)
+}
+
+const (
+    maxQueryValueLen      = 256 // longest accepted value of a single parameter
+    maxQueryMultiValues   = 10  // most values accepted for a repeatable parameter
+    maxQueryNumericDigits = 9
+)
+
+var (
+    numericParam = queryParamRule{numeric: true}
+    stringParam  = queryParamRule{}
+    multiParam   = queryParamRule{multi: true}
+
+    // v1/v2 pagination (page-number style, as in Galaxy's next links).
+    pageQueryParams = map[string]queryParamRule{
+        "page":      numericParam,
+        "page_size": numericParam,
+    }
+
+    // v1 role lookup: ansible-galaxy sends ?owner__username=<user>&name=<role>.
+    v1RoleListQueryParams = map[string]queryParamRule{
+        "page":            numericParam,
+        "page_size":       numericParam,
+        "owner__username": stringParam,
+        "name":            stringParam,
+    }
+
+    // v3 pagination (limit/offset style, as in Galaxy's links.next).
+    limitOffsetQueryParams = map[string]queryParamRule{
+        "limit":  numericParam,
+        "offset": numericParam,
+    }
+
+    // v3 collection-version search: the filters of pulp_ansible's
+    // CollectionVersionSearchFilter, plus pagination.
+    v3SearchQueryParams = map[string]queryParamRule{
+        "limit":                  numericParam,
+        "offset":                 numericParam,
+        "name":                   stringParam,
+        "namespace":              stringParam,
+        "version":                stringParam,
+        "version_range":          stringParam,
+        "repository_name":        multiParam,
+        "repository":             multiParam,
+        "repository_version":     stringParam,
+        "repository_label":       stringParam,
+        "distribution":           multiParam,
+        "distribution_base_path": multiParam,
+        "dependency":             stringParam,
+        "is_highest":             stringParam,
+        "highest":                stringParam,
+        "is_deprecated":          stringParam,
+        "deprecated":             stringParam,
+        "is_signed":              stringParam,
+        "signed":                 stringParam,
+        "q":                      stringParam,
+        "keywords":               stringParam,
+        "tags":                   stringParam,
+        "order_by":               stringParam,
+    }
+)
+
+// allowedQueryParams returns the query parameters accepted for a request path.
+func allowedQueryParams(urlPath string) map[string]queryParamRule {
+    switch {
+    case urlPath == "/api/v1/roles/":
+        return v1RoleListQueryParams
+    case urlPath == "/api/v3/plugin/ansible/search/collection-versions/":
+        return v3SearchQueryParams
+    case strings.HasPrefix(urlPath, "/api/v1/"), strings.HasPrefix(urlPath, "/api/v2/"):
+        return pageQueryParams
+    default:
+        return limitOffsetQueryParams
+    }
+}
+
+// validateQueryParams checks a request's query parameters against the allowlist
+// for its path. Only parameters that Galaxy clients send, or that Galaxy puts in
+// its own pagination links, are forwarded upstream and become part of the cache key.
+func validateQueryParams(urlPath string, query url.Values) error {
+    allowed := allowedQueryParams(urlPath)
+    for name, values := range query {
+        rule, ok := allowed[name]
+        if !ok {
+            if len(name) > 64 {
+                name = name[:64]
+            }
+            return fmt.Errorf("unsupported query parameter %q", name)
+        }
+        if len(values) > 1 && !rule.multi {
+            return fmt.Errorf("query parameter %q may only be given once", name)
+        }
+        if len(values) > maxQueryMultiValues {
+            return fmt.Errorf("query parameter %q has too many values", name)
+        }
+        for _, v := range values {
+            if len(v) > maxQueryValueLen {
+                return fmt.Errorf("query parameter %q is too long", name)
+            }
+            if rule.numeric && !isQueryNumber(v) {
+                return fmt.Errorf("query parameter %q must be a non-negative integer", name)
+            }
+        }
+    }
+    return nil
+}
+
+func isQueryNumber(v string) bool {
+    if v == "" || len(v) > maxQueryNumericDigits {
+        return false
+    }
+    for i := 0; i < len(v); i++ {
+        if v[i] < '0' || v[i] > '9' {
+            return false
+        }
+    }
+    return true
+}
+
 func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
 
     /*************************************
@@ -933,8 +1058,14 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
 
     // get the upstream response
     urlPath := c.Request.URL.Path
+    query := c.Request.URL.Query()
+    if err := validateQueryParams(urlPath, query); err != nil {
+        slog.Warn("Rejected query parameters", "path", urlPath, "error", err)
+        c.JSON(400, gin.H{"error": err.Error()})
+        return
+    }
     slog.Info("Upstream request", "rhost", rhost, "path", urlPath)
-    uresp := g.getUpstreamURL(rhost, urlPath, c.Request.URL.Query())
+    uresp := g.getUpstreamURL(rhost, urlPath, query)
 
     // set response headers directly from http.Header (no JSON deserialization needed)
     for k, values := range uresp.Headers {
