@@ -1058,7 +1058,14 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
 
     // get the upstream response
     urlPath := c.Request.URL.Path
-    query := c.Request.URL.Query()
+    // Parse the raw query ourselves: URL.Query() silently drops malformed pairs
+    // (bad percent escapes, ';' separators), which should be rejected instead.
+    query, err := url.ParseQuery(c.Request.URL.RawQuery)
+    if err != nil {
+        slog.Warn("Rejected malformed query string", "path", urlPath, "error", err)
+        c.JSON(400, gin.H{"error": "malformed query string"})
+        return
+    }
     if err := validateQueryParams(urlPath, query); err != nil {
         slog.Warn("Rejected query parameters", "path", urlPath, "error", err)
         c.JSON(400, gin.H{"error": err.Error()})

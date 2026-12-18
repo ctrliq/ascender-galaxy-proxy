@@ -766,3 +766,30 @@ func TestGalaxyHandler_RejectsUnknownQueryParam(t *testing.T) {
 		t.Errorf("valid request: status = %d, upstream calls = %d; want 200, 1", w.Code, calls.Load())
 	}
 }
+
+// Malformed query strings are rejected rather than having the bad pairs
+// silently dropped.
+func TestGalaxyHandler_RejectsMalformedQuery(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	router := newTestRouter(g)
+
+	const path = "/api/v3/collections/community/general/versions/"
+	for _, q := range []string{"limit=%ZZ", "limit=1&limit=%ZZ", "%ZZ=1", "limit=100;offset=0"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+"?"+q, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("?%s: status = %d, want 400", q, w.Code)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("upstream calls = %d, want 0", calls.Load())
+	}
+}
