@@ -65,6 +65,7 @@ import (
     "os/signal"
     "path/filepath"
     "runtime/debug"
+    "sort"
     "strconv"
     "strings"
     "sync"
@@ -979,25 +980,51 @@ var (
     }
 )
 
-// allowedQueryParams returns the query parameters accepted for a request path.
-func allowedQueryParams(urlPath string) map[string]queryParamRule {
-    switch {
-    case urlPath == "/api/v1/roles/":
-        return v1RoleListQueryParams
-    case urlPath == "/api/v3/plugin/ansible/search/collection-versions/":
-        return v3SearchQueryParams
-    case strings.HasPrefix(urlPath, "/api/v1/"), strings.HasPrefix(urlPath, "/api/v2/"):
-        return pageQueryParams
-    default:
-        return limitOffsetQueryParams
-    }
+// noQueryParams is the allowlist for detail and root routes, which take none.
+var noQueryParams = map[string]queryParamRule{}
+
+// galaxyRouteQueryParams maps every proxied Galaxy API route pattern to the
+// query parameters it accepts. registerRoutes registers exactly these routes.
+var galaxyRouteQueryParams = map[string]map[string]queryParamRule{
+    // v1
+    "/api/v1/":                                  noQueryParams,
+    "/api/v1/users/":                            pageQueryParams,
+    "/api/v1/users/:userid/":                    noQueryParams,
+    "/api/v1/namespaces/":                       pageQueryParams,
+    "/api/v1/namespaces/:namespaceid/":          noQueryParams,
+    "/api/v1/namespaces/:namespaceid/content/":  pageQueryParams,
+    "/api/v1/namespaces/:namespaceid/owners/":   pageQueryParams,
+    "/api/v1/roles/":                            v1RoleListQueryParams,
+    "/api/v1/roles/:roleid/":                    noQueryParams,
+    "/api/v1/roles/:roleid/versions/":           pageQueryParams,
+    // v2
+    "/api/v2/":                                                noQueryParams,
+    "/api/v2/collections/":                                    pageQueryParams,
+    "/api/v2/collections/:namespace/:name/":                   noQueryParams,
+    "/api/v2/collections/:namespace/:name/versions/":          pageQueryParams,
+    "/api/v2/collections/:namespace/:name/versions/:version/": noQueryParams,
+    // v3
+    "/api/v3/":                                                noQueryParams,
+    "/api/v3/collections/":                                    limitOffsetQueryParams,
+    "/api/v3/collections/:namespace/:name":                    noQueryParams,
+    "/api/v3/collections/:namespace/:name/":                   noQueryParams,
+    "/api/v3/collections/:namespace/:name/versions/":          limitOffsetQueryParams,
+    "/api/v3/collections/:namespace/:name/versions/:version/": noQueryParams,
+    "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name":                    noQueryParams,
+    "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/":                   noQueryParams,
+    "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/":          limitOffsetQueryParams,
+    "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/:version/": noQueryParams,
+    "/api/v3/plugin/ansible/search/collection-versions/":                                             v3SearchQueryParams,
+    // Galaxy can emit this distribution-scoped URL in versions pagination links.
+    "/api/content/published/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/": limitOffsetQueryParams,
 }
 
 // validateQueryParams checks a request's query parameters against the allowlist
-// for its path. Only parameters that Galaxy clients send, or that Galaxy puts in
-// its own pagination links, are forwarded upstream and become part of the cache key.
-func validateQueryParams(urlPath string, query url.Values) error {
-    allowed := allowedQueryParams(urlPath)
+// of the matched route pattern (gin's FullPath). An unknown route accepts none.
+// Only parameters that Galaxy clients send, or that Galaxy puts in its own
+// pagination links, are forwarded upstream and become part of the cache key.
+func validateQueryParams(route string, query url.Values) error {
+    allowed := galaxyRouteQueryParams[route]
     for name, values := range query {
         rule, ok := allowed[name]
         if !ok {
@@ -1066,7 +1093,7 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
         c.JSON(400, gin.H{"error": "malformed query string"})
         return
     }
-    if err := validateQueryParams(urlPath, query); err != nil {
+    if err := validateQueryParams(c.FullPath(), query); err != nil {
         slog.Warn("Rejected query parameters", "path", urlPath, "error", err)
         c.JSON(400, gin.H{"error": err.Error()})
         return
@@ -1456,41 +1483,12 @@ func (g *GalaxyProxy) registerRoutes(r *gin.Engine) {
         c.String(200, "OK")
     })
 
-    // Register upstream handler routes
-    galaxyRoutes := []string{
-        // v1
-        "/api/v1/",
-        "/api/v1/users/",
-        "/api/v1/users/:userid/",
-        "/api/v1/namespaces/",
-        "/api/v1/namespaces/:namespaceid/",
-        "/api/v1/namespaces/:namespaceid/content/",
-        "/api/v1/namespaces/:namespaceid/owners/",
-        "/api/v1/roles/",
-        "/api/v1/roles/:roleid/",
-        "/api/v1/roles/:roleid/versions/",
-        // v2
-        "/api/v2/",
-        "/api/v2/collections/",
-        "/api/v2/collections/:namespace/:name/",
-        "/api/v2/collections/:namespace/:name/versions/",
-        "/api/v2/collections/:namespace/:name/versions/:version/",
-        // v3
-        "/api/v3/",
-        "/api/v3/collections/",
-        "/api/v3/collections/:namespace/:name",
-        "/api/v3/collections/:namespace/:name/",
-        "/api/v3/collections/:namespace/:name/versions/",
-        "/api/v3/collections/:namespace/:name/versions/:version/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
-        "/api/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/:version/",
-        "/api/v3/plugin/ansible/search/collection-versions/",
-        // Galaxy can emit this distribution-scoped URL in versions pagination links.
-        "/api/content/published/v3/plugin/ansible/content/published/collections/index/:namespace/:name/versions/",
+    // Register upstream handler routes (sorted for a deterministic order)
+    galaxyRoutes := make([]string, 0, len(galaxyRouteQueryParams))
+    for route := range galaxyRouteQueryParams {
+        galaxyRoutes = append(galaxyRoutes, route)
     }
-
+    sort.Strings(galaxyRoutes)
     for _, route := range galaxyRoutes {
         r.GET(route, g.GalaxyHandler)
     }
