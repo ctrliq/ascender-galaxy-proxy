@@ -157,10 +157,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Push through the depot admin tier: its OCI registry writes the S3
+      # bucket the CDN tier (cdn.depot.ciq.com) serves pulls from, so the new
+      # tags are pullable right away (the depot.ciq.com droplet only reaches
+      # the CDN on its push-loop cycle).
       - name: Log in to Depot
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
-          registry: depot.ciq.com
+          registry: admin.depot.ciq.com
           username: ${{ secrets.DEPOT_USER }}
           password: ${{ secrets.PROD_DEPOT_PASSWORD }}
 
@@ -175,6 +179,6 @@ jobs:
       - name: Push Galaxy Proxy Images to Depot
         run: |
           docker buildx imagetools create \
-            -t "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:${IMAGE_VERSION}" \
-            -t "depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:latest" \
+            -t "admin.depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:${IMAGE_VERSION}" \
+            -t "admin.depot.ciq.com/ascender-ledger-pro/ascender-galaxy-proxy-images/ascender-galaxy-proxy:latest" \
             "ghcr.io/${{ github.repository }}:${IMAGE_VERSION}"
