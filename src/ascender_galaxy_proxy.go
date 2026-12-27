@@ -41,6 +41,9 @@ Environment variables:
 - CLEAR_CACHE_ON_START: If set to "1" or "True", clears cache directory on startup
 - MEM_CACHE_SIZE: Maximum items in the in-memory LRU cache (default: 2000)
 - HTTP_PROXY: HTTP proxy URL for upstream requests (e.g. http://proxy.example.com:8080)
+- SERVE_STALE_ON_ERROR: If set to "1" or "true", answer from an expired cache entry when the upstream
+  request fails (no response, HTTP 5XX or 429) instead of returning the error (default: off)
+- SERVE_STALE_MAX_AGE: Oldest entry, in days (0-365), that may be served stale; 0 or unset means no limit
 
 */
 
@@ -161,6 +164,8 @@ type GalaxyProxy struct {
     memCache             *lruCache
     queryCacheExpire     time.Duration
     artifactCacheExpire  time.Duration
+    serveStaleOnError    bool          // answer from an expired entry when the upstream request fails
+    serveStaleMaxAge     time.Duration // oldest entry served stale; 0 means no limit
     httpClient           *http.Client
     done                 chan struct{} // signals background goroutines to stop
 }
@@ -191,12 +196,14 @@ type GalaxyResponse struct {
     Headers http.Header
     Body    RawBytes
     Fetched string
+    Stale   bool `json:"-"` // set when answered from an expired entry; never stored on disk
 }
 
 type Metrics struct {
     CacheHits                       atomic.Int64
     CacheExpires                    atomic.Int64
     CacheMisses                     atomic.Int64
+    CacheStaleServed                atomic.Int64
     UpstreamSuccess                 atomic.Int64
     UpstreamClientErrors            atomic.Int64
     UpstreamServerErrors            atomic.Int64
@@ -210,6 +217,7 @@ type metricsSnapshot struct {
     CacheHits                 int64   `json:"CacheHits"`
     CacheExpires              int64   `json:"CacheExpires"`
     CacheMisses               int64   `json:"CacheMisses"`
+    CacheStaleServed          int64   `json:"CacheStaleServed"`
     UpstreamSuccess           int64   `json:"UpstreamSuccess"`
     UpstreamClientErrors      int64   `json:"UpstreamClientErrors"`
     UpstreamServerErrors      int64   `json:"UpstreamServerErrors"`
@@ -223,6 +231,7 @@ func (m *Metrics) snapshot() metricsSnapshot {
         CacheHits:                 m.CacheHits.Load(),
         CacheExpires:              m.CacheExpires.Load(),
         CacheMisses:               m.CacheMisses.Load(),
+        CacheStaleServed:          m.CacheStaleServed.Load(),
         UpstreamSuccess:           m.UpstreamSuccess.Load(),
         UpstreamClientErrors:      m.UpstreamClientErrors.Load(),
         UpstreamServerErrors:      m.UpstreamServerErrors.Load(),
@@ -236,6 +245,7 @@ func (m *Metrics) restore(s metricsSnapshot) {
     m.CacheHits.Store(s.CacheHits)
     m.CacheExpires.Store(s.CacheExpires)
     m.CacheMisses.Store(s.CacheMisses)
+    m.CacheStaleServed.Store(s.CacheStaleServed)
     m.UpstreamSuccess.Store(s.UpstreamSuccess)
     m.UpstreamClientErrors.Store(s.UpstreamClientErrors)
     m.UpstreamServerErrors.Store(s.UpstreamServerErrors)
@@ -248,6 +258,7 @@ func (m *Metrics) reset() {
     m.CacheHits.Store(0)
     m.CacheExpires.Store(0)
     m.CacheMisses.Store(0)
+    m.CacheStaleServed.Store(0)
     m.UpstreamSuccess.Store(0)
     m.UpstreamClientErrors.Store(0)
     m.UpstreamServerErrors.Store(0)
@@ -494,6 +505,27 @@ func shouldClearCacheOnStart() bool {
     return value == "1" || strings.EqualFold(value, "true")
 }
 
+func shouldServeStaleOnError() bool {
+    value := os.Getenv("SERVE_STALE_ON_ERROR")
+    return value == "1" || strings.EqualFold(value, "true")
+}
+
+// staleEligible reports whether a failed upstream attempt may be answered with an
+// expired cache entry. status is the upstream HTTP status, or 0 when no response
+// arrived. 5XX and 429 are transient. Any other 4XX (404, 410, 401, 403) is an
+// answer from upstream, not a failure, and is passed through.
+func staleEligible(status int) bool {
+    return status == 0 || status == http.StatusTooManyRequests || status >= 500
+}
+
+// staleAllowed reports whether an expired entry of the given age may be served.
+func (g *GalaxyProxy) staleAllowed(age time.Duration) bool {
+    if !g.serveStaleOnError {
+        return false
+    }
+    return g.serveStaleMaxAge == 0 || age <= g.serveStaleMaxAge
+}
+
 // ── Cache / metrics methods on GalaxyProxy ──────────────────────────
 
 func (g *GalaxyProxy) clearCacheDirectory() error {
@@ -581,6 +613,8 @@ func (g *GalaxyProxy) incrementMetric(metricType string) {
         g.metrics.CacheExpires.Add(1)
     case "miss":
         g.metrics.CacheMisses.Add(1)
+    case "stale_served":
+        g.metrics.CacheStaleServed.Add(1)
     case "upstream_success":
         g.metrics.UpstreamSuccess.Add(1)
     case "upstream_client_error":
@@ -697,13 +731,22 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
         return GalaxyResponse{Code: 500}
     }
 
+    // An expired entry stays on disk until a new copy replaces it. It is the
+    // fallback when SERVE_STALE_ON_ERROR is on and the upstream fetch fails.
+    haveStale := false
+    var staleAge time.Duration
+
     // check disk cache
     if fileInfo, err := os.Stat(fname); err == nil {
         fileAge := time.Since(fileInfo.ModTime())
         if fileAge > g.queryCacheExpire {
             slog.Info("Disk cache expired", "url", upstreamURL, "path", fname)
             g.incrementMetric("expire")
-            _ = os.Remove(fname)
+            // Do not remove the file here. An expired entry is replaced atomically
+            // (temp file + rename) only after a successful upstream response, so an
+            // upstream failure leaves the last good copy on disk.
+            haveStale = true
+            staleAge = fileAge
         } else {
             t := time.Now()
             if byteValue, err := os.ReadFile(fname); err != nil {
@@ -731,6 +774,29 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
         }
     }
 
+    // serveStale answers a failed upstream fetch with the expired disk entry, when
+    // SERVE_STALE_ON_ERROR allows it. status is the upstream HTTP status, or 0 when
+    // there was no response. The stale copy is not put in the memory cache, so
+    // every request retries upstream.
+    serveStale := func(status int, reason string) (GalaxyResponse, bool) {
+        if !haveStale || !g.staleAllowed(staleAge) || !staleEligible(status) {
+            return GalaxyResponse{}, false
+        }
+        byteValue, err := os.ReadFile(fname)
+        if err != nil {
+            return GalaxyResponse{}, false
+        }
+        var stale GalaxyResponse
+        if err := json.Unmarshal(byteValue, &stale); err != nil || stale.Url != upstreamURL {
+            return GalaxyResponse{}, false
+        }
+        slog.Warn("Serving stale cache entry, upstream failed", "url", upstreamURL, "path", fname,
+            "age", staleAge.Round(time.Second).String(), "reason", reason)
+        g.incrementMetric("stale_served")
+        stale.Stale = true
+        return stale, true
+    }
+
     // fetch from upstream
     slog.Info("Cache miss", "url", upstreamURL, "path", fname)
     g.incrementMetric("miss")
@@ -740,6 +806,9 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
         slog.Error("Error fetching upstream", "url", upstreamURL, "error", err)
         g.addResponseTime("upstream", time.Since(t1).Seconds())
         g.incrementMetric("upstream_no_response")
+        if stale, ok := serveStale(0, err.Error()); ok {
+            return stale
+        }
         return GalaxyResponse{Code: 502}
     }
     defer func() { _ = uresp.Body.Close() }()
@@ -758,6 +827,10 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
             // Unexpected redirect not followed by the HTTP client
             g.incrementMetric("upstream_client_error")
         }
+        if stale, ok := serveStale(uresp.StatusCode, fmt.Sprintf("upstream status %d", uresp.StatusCode)); ok {
+            g.addResponseTime("upstream", time.Since(t1).Seconds())
+            return stale
+        }
         const maxErrorBodySize = 1 * 1024 * 1024 // 1MB limit for error responses
         errBody, readErr := io.ReadAll(io.LimitReader(uresp.Body, maxErrorBodySize))
         g.addResponseTime("upstream", time.Since(t1).Seconds())
@@ -775,6 +848,9 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
     g.addResponseTime("upstream", time.Since(t1).Seconds())
     if err != nil {
         slog.Error("Error reading response body", "error", err)
+        if stale, ok := serveStale(0, err.Error()); ok {
+            return stale
+        }
         return GalaxyResponse{Code: 502}
     }
     if int64(len(body)) > maxAPIResponseSize {
@@ -902,6 +978,7 @@ func (g *GalaxyProxy) MetricsHandler(c *gin.Context) {
     writeCounter("galaxy_proxy_cache_hits_total", "Total number of cache hits", snap.CacheHits)
     writeCounter("galaxy_proxy_cache_expires_total", "Total number of expired cache entries", snap.CacheExpires)
     writeCounter("galaxy_proxy_cache_misses_total", "Total number of cache misses", snap.CacheMisses)
+    writeCounter("galaxy_proxy_cache_stale_served_total", "Total number of expired cache entries served because the upstream request failed", snap.CacheStaleServed)
     writeCounter("galaxy_proxy_upstream_success_total", "Total number of successful upstream responses (HTTP 200)", snap.UpstreamSuccess)
     writeCounter("galaxy_proxy_upstream_server_4XX_errors_total", "Total number of upstream client errors (HTTP 400-499)", snap.UpstreamClientErrors)
     writeCounter("galaxy_proxy_upstream_server_5XX_errors_total", "Total number of upstream server errors (HTTP 500-599)", snap.UpstreamServerErrors)
@@ -1063,6 +1140,9 @@ func isQueryNumber(v string) bool {
     return true
 }
 
+// staleWarning is the Warning header sent with a response served from an expired entry.
+const staleWarning = `110 - "Response is Stale"`
+
 func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
 
     /*************************************
@@ -1108,6 +1188,10 @@ func (g *GalaxyProxy) GalaxyHandler(c *gin.Context) {
                 c.Writer.Header().Add(k, v)
             }
         }
+    }
+
+    if uresp.Stale {
+        c.Writer.Header().Set("Warning", staleWarning)
     }
 
     // return the body
@@ -1165,11 +1249,16 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     fpath := filepath.Join(fdir, artifactFilename)
 
     // check cache file
+    haveStale := false
+    var staleAge time.Duration
     if fileInfo, err := os.Stat(fpath); err == nil {
         fileAge := time.Since(fileInfo.ModTime())
         if fileAge > g.artifactCacheExpire {
             slog.Info("Artifact cache expired", "path", fpath)
-            _ = os.Remove(fpath)
+            // Keep the file until a new copy has been downloaded: the download is
+            // written to a temp file and renamed over fpath only on success.
+            haveStale = true
+            staleAge = fileAge
         } else {
             slog.Info("Artifact cache hit", "path", fpath)
             c.File(fpath)
@@ -1181,9 +1270,27 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     downloadURL := g.upstreamBaseURL + c.Request.URL.Path
     slog.Info("Artifact cache miss", "url", downloadURL, "path", fpath)
 
+    // serveStale answers a failed download with the expired file, when
+    // SERVE_STALE_ON_ERROR allows it. status is the upstream HTTP status, or 0
+    // when there was no response.
+    serveStale := func(status int, reason string) bool {
+        if !haveStale || !g.staleAllowed(staleAge) || !staleEligible(status) {
+            return false
+        }
+        slog.Warn("Serving stale artifact, upstream failed", "url", downloadURL, "path", fpath,
+            "age", staleAge.Round(time.Second).String(), "reason", reason)
+        g.incrementMetric("stale_served")
+        c.Header("Warning", staleWarning)
+        c.File(fpath)
+        return true
+    }
+
     resp, err := g.httpClient.Get(downloadURL)
     if err != nil {
         slog.Error("Error downloading artifact", "url", downloadURL, "error", err)
+        if serveStale(0, err.Error()) {
+            return
+        }
         c.JSON(500, gin.H{"error": "Failed to download artifact"})
         return
     }
@@ -1192,6 +1299,9 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     // check HTTP status
     if resp.StatusCode != 200 {
         slog.Warn("Upstream returned error for artifact", "status", resp.StatusCode, "url", downloadURL)
+        if serveStale(resp.StatusCode, fmt.Sprintf("upstream status %d", resp.StatusCode)) {
+            return
+        }
         c.JSON(resp.StatusCode, gin.H{"error": "Upstream error"})
         return
     }
@@ -1337,6 +1447,8 @@ func main() {
         os.Exit(1)
     }
     slog.Info("Base URL configured", "baseURL", baseURL)
+    slog.Info("Serve stale on upstream error", "enabled", shouldServeStaleOnError(),
+        "maxAge", getCacheExpire("SERVE_STALE_MAX_AGE", 0).String())
 
     // Set Gin mode based on DEBUG env var
     if debugMode {
@@ -1361,6 +1473,8 @@ func main() {
         memCache:             newLRUCache(getMemCacheSize()),
         queryCacheExpire:     getCacheExpire("QUERY_CACHE_EXPIRE", 1),
         artifactCacheExpire:  getCacheExpire("ARTIFACT_CACHE_EXPIRE", 30),
+        serveStaleOnError:    shouldServeStaleOnError(),
+        serveStaleMaxAge:     getCacheExpire("SERVE_STALE_MAX_AGE", 0),
         httpClient:           newHTTPClient(os.Getenv("HTTP_PROXY")),
         done:                 make(chan struct{}),
     }

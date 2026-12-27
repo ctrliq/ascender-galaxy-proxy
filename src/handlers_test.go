@@ -825,3 +825,207 @@ func TestGalaxyHandler_RejectsMalformedQuery(t *testing.T) {
 		t.Errorf("upstream calls = %d, want 0", calls.Load())
 	}
 }
+
+// ── expired artifacts and upstream failures ─────────────────────────
+
+// writeExpiredArtifact stores an artifact in the download cache and ages it
+// past artifactCacheExpire.
+func writeExpiredArtifact(t *testing.T, g *GalaxyProxy, urlPath string, content []byte) string {
+	t.Helper()
+	downloadDir := filepath.Join(g.cacheDir, "download")
+	if err := os.MkdirAll(downloadDir, 0700); err != nil {
+		t.Fatalf("MkdirAll(%q) error: %v", downloadDir, err)
+	}
+	fpath := filepath.Join(downloadDir, artifactCacheFilename(urlPath, filepath.Base(urlPath)))
+	if err := os.WriteFile(fpath, content, 0600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", fpath, err)
+	}
+	old := time.Now().Add(-90 * 24 * time.Hour)
+	if err := os.Chtimes(fpath, old, old); err != nil {
+		t.Fatalf("Chtimes(%q) error: %v", fpath, err)
+	}
+	return fpath
+}
+
+// A failed upstream download must not destroy an expired artifact.
+func TestArtifactHandler_ExpiredArtifactKeptWhenUpstreamFails(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int // 0 = transport error
+		wantCode int
+	}{
+		{"transport error", 0, 500},
+		{"500", 500, 500},
+		{"503", 503, 503},
+		{"404", 404, 404},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestProxy(t)
+			g.httpClient = upstreamStub(tc.status)
+			const urlPath = "/download/old-artifact.tar.gz"
+			content := []byte("old-artifact-bytes")
+			fpath := writeExpiredArtifact(t, g, urlPath, content)
+
+			w := httptest.NewRecorder()
+			newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+
+			if w.Code != tc.wantCode {
+				t.Errorf("status = %d, want %d", w.Code, tc.wantCode)
+			}
+			got, err := os.ReadFile(fpath)
+			if err != nil {
+				t.Fatalf("expired artifact was removed after a failed download: %v", err)
+			}
+			if string(got) != string(content) {
+				t.Errorf("expired artifact was modified after a failed download")
+			}
+		})
+	}
+}
+
+// A successful download replaces the expired artifact.
+func TestArtifactHandler_ExpiredArtifactReplacedOnSuccess(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "new-artifact-bytes")
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	const urlPath = "/download/old-artifact.tar.gz"
+	fpath := writeExpiredArtifact(t, g, urlPath, []byte("old-artifact-bytes"))
+
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+
+	if w.Code != 200 || w.Body.String() != "new-artifact-bytes" {
+		t.Fatalf("response = %d %q, want the new artifact", w.Code, w.Body.String())
+	}
+	got, err := os.ReadFile(fpath)
+	if err != nil || string(got) != "new-artifact-bytes" {
+		t.Errorf("cache file = %q (err %v), want the new artifact", got, err)
+	}
+}
+
+// ── serve stale on upstream failure (handlers) ──────────────────────
+
+// A stale answer carries a Warning header and the stale-served counter moves.
+func TestGalaxyHandler_ServeStaleWarningHeader(t *testing.T) {
+	g := newTestProxy(t)
+	g.serveStaleOnError = true
+	g.httpClient = upstreamStub(503)
+	const path = "/api/v1/roles/"
+	upstreamURL := g.upstreamBaseURL + path
+	fhash := cacheKey(upstreamURL)
+	writeExpiredEntry(t, g, upstreamURL, fhash)
+
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"old":true`) {
+		t.Fatalf("response = %d %s, want the stale 200 entry", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Warning"); got != staleWarning {
+		t.Errorf("Warning = %q, want %q", got, staleWarning)
+	}
+	if got := g.metrics.CacheStaleServed.Load(); got != 1 {
+		t.Errorf("CacheStaleServed = %d, want 1", got)
+	}
+
+	// the metric is exposed with the name operators alert on
+	mw := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(mw, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(mw.Body.String(), "galaxy_proxy_cache_stale_served_total 1") {
+		t.Errorf("metrics body missing galaxy_proxy_cache_stale_served_total 1\n%s", mw.Body.String())
+	}
+}
+
+// A fresh response carries no Warning header.
+func TestGalaxyHandler_NoWarningWhenUpstreamHealthy(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"fresh":true}`)
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	g.serveStaleOnError = true
+	setUpstream(g, upstream.URL, upstream.Client())
+	const path = "/api/v1/roles/"
+	writeExpiredEntry(t, g, upstream.URL+path, cacheKey(upstream.URL+path))
+
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"fresh":true`) {
+		t.Fatalf("response = %d %s, want the fresh entry", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Warning"); got != "" {
+		t.Errorf("Warning = %q on a healthy upstream, want none", got)
+	}
+}
+
+// An expired artifact is served when the download fails and the setting is on.
+func TestArtifactHandler_ServeStaleOnUpstreamFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int // 0 = transport error
+		wantStale bool
+		wantCode  int
+	}{
+		{"transport error", 0, true, 200},
+		{"500", 500, true, 200},
+		{"503", 503, true, 200},
+		{"429", 429, true, 200},
+		{"404", 404, false, 404},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestProxy(t)
+			g.serveStaleOnError = true
+			g.httpClient = upstreamStub(tc.status)
+			const urlPath = "/download/old-artifact.tar.gz"
+			content := []byte("old-artifact-bytes")
+			fpath := writeExpiredArtifact(t, g, urlPath, content)
+
+			w := httptest.NewRecorder()
+			newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+
+			if w.Code != tc.wantCode {
+				t.Errorf("status = %d, want %d", w.Code, tc.wantCode)
+			}
+			if tc.wantStale {
+				if w.Body.String() != string(content) {
+					t.Errorf("body = %q, want the stale artifact", w.Body.String())
+				}
+				if got := w.Header().Get("Warning"); got != staleWarning {
+					t.Errorf("Warning = %q, want %q", got, staleWarning)
+				}
+				if got := g.metrics.CacheStaleServed.Load(); got != 1 {
+					t.Errorf("CacheStaleServed = %d, want 1", got)
+				}
+			} else if w.Header().Get("Warning") != "" {
+				t.Errorf("unexpected Warning header on a passed-through %d", tc.status)
+			}
+			if got, err := os.ReadFile(fpath); err != nil || string(got) != string(content) {
+				t.Errorf("expired artifact must stay untouched on disk (err %v)", err)
+			}
+		})
+	}
+}
+
+// With the setting off (the default) the artifact error is returned, as before.
+func TestArtifactHandler_ServeStaleOffByDefault(t *testing.T) {
+	g := newTestProxy(t)
+	g.httpClient = upstreamStub(503)
+	const urlPath = "/download/old-artifact.tar.gz"
+	writeExpiredArtifact(t, g, urlPath, []byte("old-artifact-bytes"))
+
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, urlPath, nil))
+
+	if w.Code != 503 || w.Header().Get("Warning") != "" {
+		t.Errorf("response = %d warning %q, want the upstream 503 without a Warning", w.Code, w.Header().Get("Warning"))
+	}
+}

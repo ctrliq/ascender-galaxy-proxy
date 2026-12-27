@@ -343,3 +343,261 @@ func TestGetUpstreamURL_QueryParamsIsolateEntries(t *testing.T) {
 		t.Errorf("upstream calls = %d, want 2", calls.Load())
 	}
 }
+
+// ── expired entries and upstream failures ───────────────────────────
+
+// writeExpiredEntry stores a cached response on disk and ages its file past
+// queryCacheExpire, as if it had been fetched two days ago.
+func writeExpiredEntry(t *testing.T, g *GalaxyProxy, upstreamURL, fhash string) (fdir, fname string, raw []byte) {
+	t.Helper()
+	fdir = filepath.Join(g.cacheDir, fhash[0:3])
+	if err := os.MkdirAll(fdir, 0700); err != nil {
+		t.Fatalf("MkdirAll(%q) error: %v", fdir, err)
+	}
+	fname = filepath.Join(fdir, fhash+".json")
+	raw, err := json.Marshal(GalaxyResponse{
+		Code:    200,
+		Url:     upstreamURL,
+		Headers: http.Header{"Content-Type": {"application/json"}},
+		Body:    RawBytes(`{"old":true}`),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal error: %v", err)
+	}
+	if err := os.WriteFile(fname, raw, 0600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", fname, err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(fname, old, old); err != nil {
+		t.Fatalf("Chtimes(%q) error: %v", fname, err)
+	}
+	return fdir, fname, raw
+}
+
+// upstreamStub returns a client whose every request fails with the given
+// status, or with a transport error when status is 0.
+func upstreamStub(status int) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if status == 0 {
+			return nil, fmt.Errorf("connection refused")
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": {"text/html"}},
+			Body:       io.NopCloser(strings.NewReader("<html>maintenance</html>")),
+			Request:    r,
+		}, nil
+	})}
+}
+
+// A failed upstream fetch must not destroy an expired entry: the file is only
+// replaced after a successful response.
+func TestFetchAndCache_ExpiredEntryKeptWhenUpstreamFails(t *testing.T) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(orig)
+
+	cases := []struct {
+		name     string
+		status   int // 0 = transport error
+		wantCode int
+	}{
+		{"transport error", 0, 502},
+		{"500", 500, 500},
+		{"502", 502, 502},
+		{"503", 503, 503},
+		{"504", 504, 504},
+		{"429", 429, 429},
+		{"404", 404, 404},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestProxy(t)
+			g.httpClient = upstreamStub(tc.status)
+			upstreamURL := g.upstreamBaseURL + "/api/v1/roles/"
+			fhash := "keepme1234abcdef"
+			fdir, fname, raw := writeExpiredEntry(t, g, upstreamURL, fhash)
+
+			result := g.fetchAndCache(upstreamURL, fhash, fdir, fname)
+
+			if result.Code != tc.wantCode {
+				t.Errorf("Code = %d, want %d", result.Code, tc.wantCode)
+			}
+			got, err := os.ReadFile(fname)
+			if err != nil {
+				t.Fatalf("expired entry was removed after a failed fetch: %v", err)
+			}
+			if string(got) != string(raw) {
+				t.Errorf("expired entry was modified after a failed fetch")
+			}
+		})
+	}
+}
+
+// A successful upstream response replaces the expired entry.
+func TestFetchAndCache_ExpiredEntryReplacedOnSuccess(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"fresh":true}`)
+	}))
+	defer upstream.Close()
+
+	g := newTestProxy(t)
+	setUpstream(g, upstream.URL, upstream.Client())
+	upstreamURL := upstream.URL + "/api/v1/roles/"
+	fhash := "replace1234abcde"
+	fdir, fname, _ := writeExpiredEntry(t, g, upstreamURL, fhash)
+
+	result := g.fetchAndCache(upstreamURL, fhash, fdir, fname)
+	if result.Code != 200 || !strings.Contains(string(result.Body), `"fresh":true`) {
+		t.Fatalf("result = %d %s, want fresh 200", result.Code, result.Body)
+	}
+	got, err := os.ReadFile(fname)
+	if err != nil {
+		t.Fatalf("cache file missing after a successful fetch: %v", err)
+	}
+	if !strings.Contains(string(got), "fresh") || strings.Contains(string(got), "old") {
+		t.Errorf("cache file was not replaced: %s", got)
+	}
+	info, err := os.Stat(fname)
+	if err != nil || time.Since(info.ModTime()) > time.Minute {
+		t.Errorf("replaced entry should have a fresh mtime, got %v (err %v)", info.ModTime(), err)
+	}
+}
+
+// ── serve stale on upstream failure ─────────────────────────────────
+
+// With SERVE_STALE_ON_ERROR on, a failed fetch is answered from the expired entry.
+func TestFetchAndCache_ServeStaleOnUpstreamFailure(t *testing.T) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(orig)
+
+	cases := []struct {
+		name      string
+		status    int // 0 = transport error
+		wantStale bool
+		wantCode  int // when not stale
+	}{
+		{"transport error", 0, true, 0},
+		{"500", 500, true, 0},
+		{"502", 502, true, 0},
+		{"503", 503, true, 0},
+		{"504", 504, true, 0},
+		{"429", 429, true, 0},
+		{"404 is an answer, not a failure", 404, false, 404},
+		{"403 is an answer, not a failure", 403, false, 403},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestProxy(t)
+			g.serveStaleOnError = true
+			g.httpClient = upstreamStub(tc.status)
+			upstreamURL := g.upstreamBaseURL + "/api/v1/roles/"
+			fhash := "stale12345abcdef"
+			fdir, fname, raw := writeExpiredEntry(t, g, upstreamURL, fhash)
+
+			result := g.fetchAndCache(upstreamURL, fhash, fdir, fname)
+
+			if tc.wantStale {
+				if !result.Stale || result.Code != 200 || !strings.Contains(string(result.Body), `"old":true`) {
+					t.Errorf("result = stale %v %d %s, want the stale 200 entry", result.Stale, result.Code, result.Body)
+				}
+				if got := g.metrics.CacheStaleServed.Load(); got != 1 {
+					t.Errorf("CacheStaleServed = %d, want 1", got)
+				}
+				if _, ok := g.memCache.Get(fhash, g.queryCacheExpire); ok {
+					t.Errorf("stale entry must not be put in the memory cache")
+				}
+			} else {
+				if result.Stale || result.Code != tc.wantCode {
+					t.Errorf("result = stale %v %d, want the upstream %d passed through", result.Stale, result.Code, tc.wantCode)
+				}
+				if got := g.metrics.CacheStaleServed.Load(); got != 0 {
+					t.Errorf("CacheStaleServed = %d, want 0", got)
+				}
+			}
+			got, err := os.ReadFile(fname)
+			if err != nil || string(got) != string(raw) {
+				t.Errorf("expired entry must stay untouched on disk (err %v)", err)
+			}
+		})
+	}
+}
+
+// With the setting off (the default) the error is returned, as before.
+func TestFetchAndCache_ServeStaleOffByDefault(t *testing.T) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(orig)
+
+	g := newTestProxy(t)
+	g.httpClient = upstreamStub(503)
+	upstreamURL := g.upstreamBaseURL + "/api/v1/roles/"
+	fhash := "stale12345abcdef"
+	fdir, fname, _ := writeExpiredEntry(t, g, upstreamURL, fhash)
+
+	result := g.fetchAndCache(upstreamURL, fhash, fdir, fname)
+	if result.Stale || result.Code != 503 {
+		t.Errorf("result = stale %v %d, want the upstream 503", result.Stale, result.Code)
+	}
+}
+
+// An entry older than SERVE_STALE_MAX_AGE is not served.
+func TestFetchAndCache_ServeStaleMaxAge(t *testing.T) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(orig)
+
+	g := newTestProxy(t)
+	g.serveStaleOnError = true
+	g.httpClient = upstreamStub(503)
+	upstreamURL := g.upstreamBaseURL + "/api/v1/roles/"
+	fhash := "stale12345abcdef"
+	fdir, fname, _ := writeExpiredEntry(t, g, upstreamURL, fhash) // 48h old
+
+	g.serveStaleMaxAge = 72 * time.Hour
+	if result := g.fetchAndCache(upstreamURL, fhash, fdir, fname); !result.Stale {
+		t.Errorf("48h old entry with a 72h limit: want stale served, got %d", result.Code)
+	}
+	g.serveStaleMaxAge = 24 * time.Hour
+	if result := g.fetchAndCache(upstreamURL, fhash, fdir, fname); result.Stale || result.Code != 503 {
+		t.Errorf("48h old entry with a 24h limit: want the upstream 503, got stale %v %d", result.Stale, result.Code)
+	}
+}
+
+// A stale entry for a different URL is never served.
+func TestFetchAndCache_ServeStaleRejectsURLMismatch(t *testing.T) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(orig)
+
+	g := newTestProxy(t)
+	g.serveStaleOnError = true
+	g.httpClient = upstreamStub(503)
+	fhash := "stale12345abcdef"
+	fdir, fname, _ := writeExpiredEntry(t, g, g.upstreamBaseURL+"/api/v1/other/", fhash)
+
+	result := g.fetchAndCache(g.upstreamBaseURL+"/api/v1/roles/", fhash, fdir, fname)
+	if result.Stale || result.Code != 503 {
+		t.Errorf("result = stale %v %d, want the upstream 503", result.Stale, result.Code)
+	}
+}
+
+func TestStaleEligible(t *testing.T) {
+	for status, want := range map[int]bool{0: true, 200: false, 301: false, 400: false, 401: false, 403: false,
+		404: false, 410: false, 429: true, 500: true, 502: true, 503: true, 504: true} {
+		if got := staleEligible(status); got != want {
+			t.Errorf("staleEligible(%d) = %v, want %v", status, got, want)
+		}
+	}
+}
+
+func TestShouldServeStaleOnError(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "0": false, "false": false, "1": true, "true": true, "True": true} {
+		t.Setenv("SERVE_STALE_ON_ERROR", value)
+		if got := shouldServeStaleOnError(); got != want {
+			t.Errorf("SERVE_STALE_ON_ERROR=%q: got %v, want %v", value, got, want)
+		}
+	}
+}

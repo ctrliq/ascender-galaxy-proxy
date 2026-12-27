@@ -20,6 +20,10 @@ data:
   UPSTREAM_BASEURL: "https://galaxy.ansible.com"
   # Clear the on-disk cache when the app starts.
   CLEAR_CACHE_ON_START: "0"
+  # Answer from an expired cache entry when the upstream request fails ("1" or "true").
+  SERVE_STALE_ON_ERROR: ""
+  # Oldest entry, in days, served stale (0 = no limit).
+  SERVE_STALE_MAX_AGE: "0"
   # Max number of responses kept in memory.
   MEM_CACHE_SIZE: "2000"
   # Optional outbound HTTP proxy for upstream calls.
