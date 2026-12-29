@@ -20,7 +20,7 @@ The proxy is normally deployed to Kubernetes by the [Ascender installer](https:/
 docker compose up --build -d
 ```
 
-The container listens on port 80 and caches into `/app/.cache`.
+The container listens on port 8080 and caches into `/app/.cache`.
 
 ## Using the proxy
 
