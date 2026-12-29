@@ -18,8 +18,9 @@ COPY --from=builder /app/ascender_galaxy_proxy /app/ascender_galaxy_proxy
 RUN chown -R 10001:10001 /app && chmod -R 755 /app
 
 WORKDIR /app
-EXPOSE 80
+EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:80/healthz || exit 1
 USER 10001:10001
 ENTRYPOINT ["/app/ascender_galaxy_proxy"]
+CMD ["-port", "8080"]
