@@ -41,8 +41,9 @@ Environment variables:
 - CLEAR_CACHE_ON_START: If set to "1" or "True", clears cache directory on startup
 - MEM_CACHE_SIZE: Maximum items in the in-memory LRU cache (default: 2000)
 - HTTP_PROXY: HTTP proxy URL for upstream requests (e.g. http://proxy.example.com:8080)
-- SERVE_STALE_ON_ERROR: If set to "1" or "true", answer from an expired cache entry when the upstream
-  request fails (no response, HTTP 5XX or 429) instead of returning the error (default: off)
+- SERVE_STALE_ON_ERROR: Answer from an expired cache entry when the upstream request fails (no
+  response, HTTP 5XX or 429) instead of returning the error. On by default, "0" or "false" turns
+  it off
 - SERVE_STALE_MAX_AGE: Oldest entry, in days (0-365), that may be served stale; 0 or unset means no limit
 
 */
@@ -505,9 +506,12 @@ func shouldClearCacheOnStart() bool {
     return value == "1" || strings.EqualFold(value, "true")
 }
 
+// shouldServeStaleOnError reports whether stale answers are enabled. They are on
+// unless SERVE_STALE_ON_ERROR is "0" or "false". An empty value counts as unset,
+// because the example deployment files pass the variable through empty.
 func shouldServeStaleOnError() bool {
     value := os.Getenv("SERVE_STALE_ON_ERROR")
-    return value == "1" || strings.EqualFold(value, "true")
+    return value != "0" && !strings.EqualFold(value, "false")
 }
 
 // staleEligible reports whether a failed upstream attempt may be answered with an
