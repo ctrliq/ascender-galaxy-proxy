@@ -17,6 +17,9 @@ services:
       URL: ${URL}
       UPSTREAM_BASEURL: ${UPSTREAM_BASEURL:-https://galaxy.ansible.com}
       CLEAR_CACHE_ON_START: ${CLEAR_CACHE_ON_START:-0}
+      # Serving expired entries when upstream fails is on by default. "false" or "0" turns it off.
+      SERVE_STALE_ON_ERROR: ${SERVE_STALE_ON_ERROR}
+      SERVE_STALE_MAX_AGE: ${SERVE_STALE_MAX_AGE:-0}
       MEM_CACHE_SIZE: ${MEM_CACHE_SIZE:-2000}
       HTTP_PROXY: ${HTTP_PROXY}
     volumes:

@@ -52,6 +52,8 @@ All configuration is by environment variable, read from `.env` in Compose deploy
 | `ARTIFACT_CACHE_EXPIRE` | `30` | Days to keep cached artifact downloads |
 | `MEM_CACHE_SIZE` | `2000` | API responses held in the in-memory LRU cache |
 | `CLEAR_CACHE_ON_START` | unset | Clear the cache and reset metrics on startup |
+| `SERVE_STALE_ON_ERROR` | `true` | Answer from an expired cache entry if the upstream request fails (no response, HTTP 5XX or 429, or an artifact download that fails part way), with a `Warning` header and `galaxy_proxy_cache_stale_served_total`. Set to `false` or `0` to return the error instead. While an expired artifact is available to fall back on, the new copy is downloaded in full before the client receives anything, and a download that sends no data for 30 seconds is abandoned in favour of the expired one |
+| `SERVE_STALE_MAX_AGE` | `0` | Oldest entry, in days (0 to 365), served stale. `0` means no limit |
 | `TRUSTED_PROXIES` | empty | Comma-separated reverse proxy IPs, for correct client IPs |
 | `HTTP_PROXY` | empty | Corporate HTTP proxy for upstream requests |
 | `GALAXY_API_TOKEN` | empty | Token required from clients, when set |
