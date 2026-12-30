@@ -42,8 +42,8 @@ Environment variables:
 - MEM_CACHE_SIZE: Maximum items in the in-memory LRU cache (default: 2000)
 - HTTP_PROXY: HTTP proxy URL for upstream requests (e.g. http://proxy.example.com:8080)
 - SERVE_STALE_ON_ERROR: Answer from an expired cache entry when the upstream request fails (no
-  response, HTTP 5XX or 429) instead of returning the error. On by default, "0" or "false" turns
-  it off
+  response, HTTP 5XX or 429, or a response body that fails part way) instead of returning the
+  error. On by default, "0" or "false" turns it off
 - SERVE_STALE_MAX_AGE: Oldest entry, in days (0-365), that may be served stale; 0 or unset means no limit
 
 */
@@ -167,6 +167,7 @@ type GalaxyProxy struct {
     artifactCacheExpire  time.Duration
     serveStaleOnError    bool          // answer from an expired entry when the upstream request fails
     serveStaleMaxAge     time.Duration // oldest entry served stale; 0 means no limit
+    staleStallTimeout    time.Duration // longest silence in a download that has a stale fallback; 0 means no bound
     httpClient           *http.Client
     done                 chan struct{} // signals background goroutines to stop
 }
@@ -982,7 +983,7 @@ func (g *GalaxyProxy) MetricsHandler(c *gin.Context) {
     writeCounter("galaxy_proxy_cache_hits_total", "Total number of cache hits", snap.CacheHits)
     writeCounter("galaxy_proxy_cache_expires_total", "Total number of expired cache entries", snap.CacheExpires)
     writeCounter("galaxy_proxy_cache_misses_total", "Total number of cache misses", snap.CacheMisses)
-    writeCounter("galaxy_proxy_cache_stale_served_total", "Total number of expired cache entries served because the upstream request failed", snap.CacheStaleServed)
+    writeCounter("galaxy_proxy_cache_stale_served_total", "Total number of expired cache entries served because they could not be refreshed from upstream", snap.CacheStaleServed)
     writeCounter("galaxy_proxy_upstream_success_total", "Total number of successful upstream responses (HTTP 200)", snap.UpstreamSuccess)
     writeCounter("galaxy_proxy_upstream_server_4XX_errors_total", "Total number of upstream client errors (HTTP 400-499)", snap.UpstreamClientErrors)
     writeCounter("galaxy_proxy_upstream_server_5XX_errors_total", "Total number of upstream server errors (HTTP 500-599)", snap.UpstreamServerErrors)
@@ -1223,6 +1224,22 @@ func artifactCacheFilename(urlPath, baseName string) string {
     return cacheKey(urlPath) + "_" + suffix
 }
 
+// stallReader restarts timer on every read that returns data, so the timer only
+// fires after a gap of at least limit, however long the whole transfer takes.
+type stallReader struct {
+    r     io.Reader
+    timer *time.Timer
+    limit time.Duration
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+    n, err := s.r.Read(p)
+    if n > 0 {
+        s.timer.Reset(s.limit)
+    }
+    return n, err
+}
+
 func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
 
     // validate api token if configured
@@ -1274,14 +1291,20 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     downloadURL := g.upstreamBaseURL + c.Request.URL.Path
     slog.Info("Artifact cache miss", "url", downloadURL, "path", fpath)
 
-    // serveStale answers a failed download with the expired file, when
-    // SERVE_STALE_ON_ERROR allows it. status is the upstream HTTP status, or 0
-    // when there was no response.
+    // With an expired file to fall back on, the whole body is saved before the
+    // client is sent anything, so a transfer that fails part way can still be
+    // answered from that file.
+    staleUsable := haveStale && g.staleAllowed(staleAge)
+
+    // serveStale answers a failed refresh with the expired file, when there is
+    // one that may be served. status is the upstream HTTP status, or 0 when no
+    // complete copy was obtained (no response, a body that failed part way, or a
+    // local error while saving it).
     serveStale := func(status int, reason string) bool {
-        if !haveStale || !g.staleAllowed(staleAge) || !staleEligible(status) {
+        if !staleUsable || !staleEligible(status) {
             return false
         }
-        slog.Warn("Serving stale artifact, upstream failed", "url", downloadURL, "path", fpath,
+        slog.Warn("Serving stale artifact, refresh failed", "url", downloadURL, "path", fpath,
             "age", staleAge.Round(time.Second).String(), "reason", reason)
         g.incrementMetric("stale_served")
         c.Header("Warning", staleWarning)
@@ -1289,7 +1312,17 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
         return true
     }
 
-    resp, err := g.httpClient.Get(downloadURL)
+    // The context is not the client's, so a client that hangs up does not abort a
+    // download that is being saved before it is sent. Until the handler returns,
+    // only the stall timer below cancels it.
+    ctx, cancel := context.WithCancel(context.Background())
+    defer cancel()
+
+    var resp *http.Response
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+    if err == nil {
+        resp, err = g.httpClient.Do(req)
+    }
     if err != nil {
         slog.Error("Error downloading artifact", "url", downloadURL, "error", err)
         if serveStale(0, err.Error()) {
@@ -1331,20 +1364,28 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     tmpFile, err := os.CreateTemp(fdir, ".tmp-")
     if err != nil {
         slog.Error("Error creating temp cache file", "dir", fdir, "error", err)
-        c.JSON(500, gin.H{"error": "Failed to create cache file"})
+        if !serveStale(0, err.Error()) {
+            c.JSON(500, gin.H{"error": "Failed to create cache file"})
+        }
         return
     }
     tmpPath := tmpFile.Name()
 
-    if contentLength >= 0 {
-        // Known size within limits: stream to client while writing to cache via TeeReader.
-        // Wrap with LimitReader to enforce the bound even if the upstream sends more bytes
-        // than advertised in Content-Length.
-        tee := io.TeeReader(io.LimitReader(resp.Body, contentLength), tmpFile)
-
+    // sendUpstreamType passes on upstream's Content-Type. Without it the type is
+    // worked out from the file name or contents.
+    sendUpstreamType := func() {
         if ct := resp.Header.Get("Content-Type"); ct != "" {
             c.Header("Content-Type", ct)
         }
+    }
+
+    if contentLength >= 0 && !staleUsable {
+        // Known size within limits and nothing to fall back on: stream to client while
+        // writing to cache via TeeReader. Wrap with LimitReader to enforce the bound
+        // even if the upstream sends more bytes than advertised in Content-Length.
+        tee := io.TeeReader(io.LimitReader(resp.Body, contentLength), tmpFile)
+
+        sendUpstreamType()
         c.Header("Content-Length", strconv.FormatInt(contentLength, 10))
         c.Status(200)
 
@@ -1373,16 +1414,35 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
         return
     }
 
-    // Unknown Content-Length: buffer to temp file, verify size, then serve
-    written, copyErr := io.Copy(tmpFile, io.LimitReader(resp.Body, maxFileSize+1))
+    // Unknown Content-Length, or a stale file to fall back on: buffer to temp
+    // file, verify size, then serve
+    body := io.Reader(resp.Body)
+    if staleUsable && g.staleStallTimeout > 0 {
+        // Without this a silent upstream holds the request until the HTTP
+        // client's overall timeout.
+        timer := time.AfterFunc(g.staleStallTimeout, cancel)
+        defer timer.Stop()
+        body = &stallReader{r: resp.Body, timer: timer, limit: g.staleStallTimeout}
+    }
+    written, copyErr := io.Copy(tmpFile, io.LimitReader(body, maxFileSize+1))
     closeErr := tmpFile.Close()
+
+    if ctx.Err() != nil {
+        copyErr = fmt.Errorf("no data from upstream for %s", g.staleStallTimeout)
+    } else if copyErr == nil && contentLength >= 0 && written <= maxFileSize && written != contentLength {
+        // Do not rely on the transport to report a body that does not match its
+        // declared length.
+        copyErr = fmt.Errorf("received %d bytes, Content-Length was %d", written, contentLength)
+    }
 
     if copyErr != nil {
         if removeErr := os.Remove(tmpPath); removeErr != nil {
             slog.Warn("Failed to remove temp cache file", "path", tmpPath, "error", removeErr)
         }
         slog.Error("Error downloading artifact", "url", downloadURL, "error", copyErr)
-        c.JSON(502, gin.H{"error": "Failed to download artifact"})
+        if !serveStale(0, copyErr.Error()) {
+            c.JSON(502, gin.H{"error": "Failed to download artifact"})
+        }
         return
     }
     if closeErr != nil {
@@ -1390,7 +1450,9 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
             slog.Warn("Failed to remove temp cache file", "path", tmpPath, "error", removeErr)
         }
         slog.Error("Error closing temp cache file", "path", tmpPath, "error", closeErr)
-        c.JSON(500, gin.H{"error": "Failed to cache artifact"})
+        if !serveStale(0, closeErr.Error()) {
+            c.JSON(500, gin.H{"error": "Failed to cache artifact"})
+        }
         return
     }
 
@@ -1406,14 +1468,23 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     // Atomically rename temp file to final cache path
     if err := os.Rename(tmpPath, fpath); err != nil {
         slog.Error("Error caching artifact", "path", fpath, "error", err)
+        if staleUsable {
+            // The new copy is complete, so send it even though it cannot be kept.
+            sendUpstreamType()
+            c.File(tmpPath)
+        } else {
+            c.JSON(500, gin.H{"error": "Failed to cache artifact"})
+        }
         if removeErr := os.Remove(tmpPath); removeErr != nil {
             slog.Warn("Failed to remove temp cache file", "path", tmpPath, "error", removeErr)
         }
-        c.JSON(500, gin.H{"error": "Failed to cache artifact"})
         return
     }
 
     // return the file
+    if contentLength >= 0 {
+        sendUpstreamType() // as the streaming path does
+    }
     c.File(fpath)
 }
 
@@ -1479,6 +1550,7 @@ func main() {
         artifactCacheExpire:  getCacheExpire("ARTIFACT_CACHE_EXPIRE", 30),
         serveStaleOnError:    shouldServeStaleOnError(),
         serveStaleMaxAge:     getCacheExpire("SERVE_STALE_MAX_AGE", 0),
+        staleStallTimeout:    30 * time.Second, // same as ResponseHeaderTimeout
         httpClient:           newHTTPClient(os.Getenv("HTTP_PROXY")),
         done:                 make(chan struct{}),
     }
