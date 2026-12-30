@@ -525,13 +525,14 @@ func TestFetchAndCache_ServeStaleOnUpstreamFailure(t *testing.T) {
 	}
 }
 
-// With the setting off (the default) the error is returned, as before.
-func TestFetchAndCache_ServeStaleOffByDefault(t *testing.T) {
+// With the setting turned off the upstream error is returned.
+func TestFetchAndCache_ServeStaleOff(t *testing.T) {
 	orig := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer slog.SetDefault(orig)
 
 	g := newTestProxy(t)
+	g.serveStaleOnError = false
 	g.httpClient = upstreamStub(503)
 	upstreamURL := g.upstreamBaseURL + "/api/v1/roles/"
 	fhash := "stale12345abcdef"
@@ -593,8 +594,23 @@ func TestStaleEligible(t *testing.T) {
 	}
 }
 
+// unsetEnv removes a variable for the duration of the test. t.Setenv records the
+// previous state, so it is restored afterwards.
+func unsetEnv(t *testing.T, name string) {
+	t.Helper()
+	t.Setenv(name, "")
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatalf("Unsetenv(%q) error: %v", name, err)
+	}
+}
+
 func TestShouldServeStaleOnError(t *testing.T) {
-	for value, want := range map[string]bool{"": false, "0": false, "false": false, "1": true, "true": true, "True": true} {
+	unsetEnv(t, "SERVE_STALE_ON_ERROR")
+	if !shouldServeStaleOnError() {
+		t.Errorf("SERVE_STALE_ON_ERROR unset: got false, want true")
+	}
+	for value, want := range map[string]bool{"": true, "0": false, "false": false, "FALSE": false, "1": true,
+		"true": true, "True": true, "yes": true} {
 		t.Setenv("SERVE_STALE_ON_ERROR", value)
 		if got := shouldServeStaleOnError(); got != want {
 			t.Errorf("SERVE_STALE_ON_ERROR=%q: got %v, want %v", value, got, want)
